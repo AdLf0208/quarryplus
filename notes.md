@@ -76,9 +76,14 @@ Implemented: the Quarry block, its FE buffer, the bounded top-down shaft, the
 per-block FE cost, the nine-slot collected-drop inventory, the commands, and
 the carried block/item/recipe/loot/lang/models/textures/pickaxe tag.
 
-1. **No frames or markers.** The default area is a centred 3 × 3 × 8 box,
-   settable per block; upstream's marker/frame area (and the 9 × 9 default
-   interior dug to `minBuildHeight + 1`) is a later slice.
+1. **Markers landed in 0.2.3 in a bounded subset; frames have not.** The
+   normal marker block/item/recipe and `/quarryplus link` bounds adoption
+   exist (see `## Frames/markers (2026-12-15, version 0.2.3)`), but there is
+   no marker block entity or consumption, no placement-time adoption, no
+   flexible/chunk markers, and the quarry does not build frame blocks
+   (`MAKE_FRAME`). The default area remains a centred 3 × 3 × 8 box, settable
+   per block; upstream's 9 × 9 default interior dug to
+   `minBuildHeight + 1` is still not implemented.
 2. **No mining animation.** Upstream moves an animated head at 1 FE/block and
    breaks on arrival; this port charges the whole break at the end of a fixed
    four-tick budget.
@@ -99,9 +104,11 @@ the carried block/item/recipe/loot/lang/models/textures/pickaxe tag.
    texture shows.
 7. **No chunk loading**, no advanced quarry, no pump, no save-to-item and no
    energy item.
-8. **The carried recipe is not craftable**: it needs `#quarryplus:markers`,
-   `c:storage_blocks/redstone`, `c:ingots/iron` and `c:obsidians`, which this
-   slice does not register. It is carried unchanged.
+8. **Both recipes are craftable since 0.2.3** (see the frames/markers
+   section): the marker recipe landed with the marker, the `c:` convention
+   tags are declared with their vanilla members, and both recipes were
+   rewritten in 26.3's string-ingredient shape (the carried 1.21 object shape
+   was malformed at this pin — every ingredient logged invalid at load).
 9. **The carried loot table's `quarryplus:machine_loot_function` is replaced**
    by the vanilla self-drop pool; the quarry item drop is unchanged.
 10. `tools/test_template.py`/`test_stage.py` are the inherited template
@@ -709,3 +716,129 @@ counts — inside blocks air, the outside column still stone, container count
 equals mined — with a `SELFTEST=1` flip of the mined count failing `EXIT:1`.
 Crafting the quarry (gap 8, the `#quarryplus:markers` recipe) stays out of
 scope until the marker items land with this slice.
+
+## Frames/markers (2026-12-15, version 0.2.3)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+Gate first, logged before any edit (`ports/_shared/evidence/quarryplus/repin-7ec3f5b/gate-framesmarkers.txt`).
+Upstream re-read at tag `v21.1.165` (commit `42d30e43…`, clone deleted after
+these findings): `NormalMarkerBlock.java:37-42` (marker, instabreak, light 7,
+no-collision, `facing` = clicked face), `NormalMarkerEntity.java:51-115`
+(`tryConnect`: nearest X marker, Z marker, XZ/ZX corner, optional Y marker;
+range = config `markerPlusRange`, default 256 at `QuarryConfigLoader.java:117`),
+`:218-225` (`Link.area()` = min/max over marker positions),
+`QuarryBlock.java:110-145` (placement adopts a linked marker's area from the
+facing-relative neighbours, `Area.assumeY`, rejects empty dig area, removes
+the markers and refunds them), `Area.java:45-63,140-145` (`assumeY` extends
+frame height to distance 4; dig interior is strict `min+1..max-1`; span < 2
+has no dig positions). Marker recipe (generated `recipe/marker.json`):
+`glg/lrl/gl␣` with `#c:dusts/glowstone`, `#c:gems/lapis`,
+`minecraft:redstone_torch`; block+item `markers` tags list marker, flexible
+and chunk markers upstream. Landed port composition at the gate: `Area` is
+the exact dig volume in BE NBT, `/quarryplus area` writes it, info reads it;
+no marker rule existed. Pin surfaces: content block/item declarations,
+26.3 recipe JSON, tag files and BE NBT bounds all present — expressible, no
+`blocked(symbol)`.
+
+### Landed subset (scope) and recorded deviations
+
+- **Normal marker only**: `quarryplus:marker` content block (stone template,
+  hardness 0, light 7, `facing` state, upstream per-facing shapes) with block
+  item, blockstate/model/textures/lang/loot/creative-tab entry, upstream
+  marker model and textures carried under the same LGPL-3.0-only licence.
+  Flexible and chunk markers are **not** ported; this slice's
+  `quarryplus:markers` block/item tags list the normal marker only.
+- **Bounds rule** (`runtime::marker_bounds`): ≥3 distinct corners, frame =
+  min/max, interior shrunk by one on X/Z (span < 2 → `None`), `assumeY`
+  frame top (`minY+4` when shorter), dig box
+  `[minX+1, minY, minZ+1]..[maxX-1, frameTop-1, maxZ-1]`.
+  Deviation: the dig bottom is the frame's lowest marker layer (upstream
+  digs to the `DigMinY` floor; slice 1 already bounds depth instead).
+- **Linkage glue**: new operator command `/quarryplus link <markerPos>`
+  (master marker) finds the nearest markers on ±X/±Z within
+  `MARKER_RANGE` (256) plus the XZ/ZX corner, derives the dig area, adopts
+  it into the horizontally adjacent quarry (area write + mining reset, FE
+  kept, mirroring `area`), feedback `Quarry linked to N markers: T blocks.`
+  Deviations: linkage is computed on demand — markers carry no block entity,
+  status or consumption and stay in the world (upstream consumes them at
+  quarry placement and refunds them; this port never reads placed facing,
+  gap 6, and the slot-write surface needs a transaction); the quarry is
+  found by neighbour scan, not placement adjacency; glue links single-layer
+  sets (the pure rule handles multi-Y frames, the Y-marker second layer is
+  not linked by glue this slice); frame-block construction (`MAKE_FRAME`,
+  15 FE/block) is not ported — the quarry digs the interior directly.
+- **Recipes (gap 8 closed)**: marker recipe landed upstream-shaped; both it
+  and the quarry recipe were rewritten in 26.3's string-ingredient form
+  (`"minecraft:dropper"`, `"#c:ingots/iron"` — the carried 1.21 object form
+  logged every ingredient invalid at load here), and the `c:` convention
+  tags are declared with their vanilla members
+  (`data/c/tags/item/{dusts/glowstone,gems/lapis,ingots/iron,obsidians,storage_blocks/redstone}.json`,
+  the actuallyadditions pattern).
+
+### Evidence (0.2.3, 40,988 B, sha256 `821c56f023430f8211419e83c3217f85d7855431a83cdaf14165d84bbff36af5`, 39 entries)
+
+Ladder forwarded first (queue local 5/5, 13 waiting): TDD red for
+`marker_bounds` forwarded `EXIT:101` (`sdk-test-red-forwarded.log`), then
+**28 passed** (25 baseline + 3 marker tests, incl. interior/exterior and
+partial-marker edges); fmt clean, clippy `-D warnings` clean; build ×2
+byte-identical forwarded; `check`/`fits` full `7ec3f5b…` pin forwarded
+`EXIT:0`; `verify-sdk-package.py` 1/1. Two earlier 0.2.3 builds
+(`f7e43d44…`, `061fad4d…`) were superseded before proof when the recipe
+format/tag fix landed; every proof leg below ran on the final bytes.
+
+Launcher: released 0.2.110 primary — forwarded attempt logged first
+(`launcher-build-forwarded.log`, `EXIT:7` far-side Nightly gap) and
+forwarded e2e likewise (`EXPORT_BUILD_EXIT:7`); local released build then
+succeeded with **no override** (`launcher-build-released.log`:
+`native build nightly-2026-12-13-7ec3f5b on 7ec3f5b: quarryplus 0.2.3`).
+No screenshot leg in this harness; the craft probe is `--offscreen` but
+asserts slot contents, not pixels — no visual claim.
+
+In-game, same run (`e2e-default.log`, PASS + EXIT:0): A–D exact as in the
+0.2.2 section, plus Phase E — markers at `(30,100,-2) (34,100,-2)
+(30,100,2) (34,100,2)` each read back `quarryplus:marker`; link reply
+`Quarry linked to 4 markers: 36 blocks.`; `info(29,100,-2)` reads
+`Quarry: 668/10000 FE, mined 36 of 36, done, inventory minecraft:cobblestone x36`
+(2,000 − 36×37 = 668); inside `32,103,0`/`32,100,0` → `minecraft:air`;
+outside column `35,103,0`/`35,100,0` → `minecraft:stone`; master marker
+still `quarryplus:marker`; container cobblestone **36**. Craft probe
+(`craft-probe.log`, PASS + EXIT:0, same bytes): `recipe give` unlocks both
+recipes (`Unlocked 1 recipe(s)`); marker crafts `quarryplus:marker` ×1
+consuming 3 glowstone dust, 4 lapis lazuli, 1 redstone torch (all counts
+null after, grid empty); quarry crafts `quarryplus:quarry` ×1 consuming
+3 iron ingots, 1 obsidian, 2 diamond pickaxes, 1 dropper, 1 redstone block,
+1 marker. Counterfactuals: `SELFTEST=1` FAIL + EXIT:1 at A's flipped
+assertion (and the load log now carries **zero** invalid-ingredient lines);
+control game FAIL + EXIT:1 with `Unknown block type 'quarryplus:quarry'`.
+
+Coverage per part: normal marker item/block — tested (place/read/craft);
+marker recipe — tested (craft + consumption); bounds derivation — tested
+(unit edges + Phase E interior/exterior); link command — tested; quarry
+recipe — tested (craft + consumption); flexible/chunk markers — not ported
+(scope above); marker consumption/refund and placement adoption — not
+ported (deviations above); frame-block construction — not ported.
+
+### Changelog for 0.2.3
+
+> Adds the normal Marker block/item and its recipe, link-command marker
+> bounds adoption (interior of the marker frame, assumeY height), and makes
+> both the marker and quarry recipes craftable in 26.3 form with declared
+> c: convention tags. Markers are not consumed and frame blocks are not
+> built in this slice; see the deviations in the port notes.
+
+## Next slice
+
+Authentic marker linkage — replace the on-demand `/quarryplus link` scan
+with upstream's consumption semantics: when a quarry first ticks (or is
+placed) next to a linked marker set, adopt the bounds without a command,
+remove the linked marker blocks, and refund one marker item per linked
+marker into the quarry inventory. Assertion: place the same four-corner
+marker set and an adjacent quarry, feed FE with **no** link command, and
+read back `mined 36 of 36`, `ctl block` on each former marker position →
+`minecraft:air`, and `ctl container` cobblestone 36 plus marker 4, with a
+`SELFTEST=1` flip of the marker count failing EXIT:1. Gate first: the
+slot-write surface (`block_entity_set_item_slot`, needs a transaction) and
+whether adoption on first tick matches upstream placement adjacency for a
+north-facing quarry (gap 6); if placement facing stays unreadable, the tick
+scan is the recorded deviation and the refund is the part that lands.

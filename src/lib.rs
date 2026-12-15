@@ -22,15 +22,17 @@ use mod_api::{
 };
 
 use runtime::{
-    Area, DEFAULT_DEPTH, DEFAULT_RADIUS, Examined, INSPECT_RANGE, LEVEL_ADMINS, MAX_ENERGY,
-    MINE_TICKS, Mining, Rights, Stack as DropStack, Tick, break_cost, drop_plan, may_inspect,
-    may_mine, spawn_protection_from,
+    Area, DEFAULT_DEPTH, DEFAULT_RADIUS, Examined, INSPECT_RANGE, LEVEL_ADMINS, MARKER_RANGE,
+    MAX_ENERGY, MINE_TICKS, Mining, Rights, Stack as DropStack, Tick, break_cost, drop_plan,
+    marker_bounds, may_inspect, may_mine, spawn_protection_from,
 };
 
 /// The block and its item.
 const QUARRY: &str = "quarryplus:quarry";
 /// The block entity type this mod declares for the block, in its own namespace.
 const QUARRY_TYPE: &str = "quarry";
+/// The normal marker block: linked markers bound a quarry's dig area.
+const MARKER: &str = "quarryplus:marker";
 /// The pickaxe drops are rolled with (upstream uses a netherite pickaxe).
 const TOOL: &str = "minecraft:netherite_pickaxe";
 /// The internal inventory, shown as a vanilla 3 x 3 grid.
@@ -254,6 +256,32 @@ fn in_place_level(host: &mut dyn ServerHost) -> Option<LevelRef> {
         .find(|level| level.in_place(host))
 }
 
+/// The block id at `pos`, or `None` when the level cannot answer.
+fn block_id(host: &dyn mod_api::Host, level: LevelRef, pos: runtime::Pos) -> Option<String> {
+    level.block(host, pos).map(|block| block.id(host))
+}
+
+/// The nearest marker along `axis` from `from`, either direction, within
+/// [`MARKER_RANGE`]: upstream's `NormalMarkerEntity.getMarker` search,
+/// without the connected-status filter (markers here carry no entity state).
+fn scan_marker(
+    host: &dyn mod_api::Host,
+    level: LevelRef,
+    from: runtime::Pos,
+    axis: usize,
+) -> Option<runtime::Pos> {
+    for distance in 1..=MARKER_RANGE {
+        for sign in [1, -1] {
+            let mut pos = from;
+            pos[axis] += sign * distance;
+            if block_id(host, level, pos).as_deref() == Some(MARKER) {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
 /// The quarry block entity at `pos`, if the block there is ours.
 fn quarry_at(
     host: &dyn mod_api::Host,
@@ -475,6 +503,9 @@ impl Hooks for Mod {
             "quarryplus area <pos:block_pos> <radius:integer> <depth:integer>",
             2,
         ));
+        event
+            .commands
+            .push(Command::op("quarryplus link <pos:block_pos>", 2));
     }
 
     /// Run the `/quarryplus` commands a player types.
@@ -579,6 +610,73 @@ impl Hooks for Mod {
                     return Flow::Cancel;
                 }
                 feedback(host, &format!("Quarry area set to {} blocks.", area.len()));
+            }
+            ["quarryplus", "link"] => {
+                // `pos` names the master marker. The link set mirrors upstream's
+                // tryConnect (nearest marker on each axis, then the far corner);
+                // the quarry adopted is a horizontal neighbour of a linked
+                // marker. Recorded deviations from upstream: markers carry no
+                // entity/link state and are not consumed, because this port has
+                // no placement-time adoption (the quarry's facing is never read).
+                if block_id(&*host, level, pos).as_deref() != Some(MARKER) {
+                    feedback(host, "No Marker there.");
+                    return Flow::Cancel;
+                }
+                let x_marker = scan_marker(&*host, level, pos, 0);
+                let z_marker = scan_marker(&*host, level, pos, 2);
+                let corner = x_marker
+                    .and_then(|x| scan_marker(&*host, level, x, 2))
+                    .or_else(|| z_marker.and_then(|z| scan_marker(&*host, level, z, 0)));
+                let (Some(x_marker), Some(z_marker)) = (x_marker, z_marker) else {
+                    feedback(host, "Marker link failed: markers are needed on both axes.");
+                    return Flow::Cancel;
+                };
+                let mut link = vec![pos, x_marker, z_marker];
+                if let Some(corner) = corner {
+                    link.push(corner);
+                }
+                let Some(area) = marker_bounds(&link) else {
+                    feedback(host, "The markers bound no dig area.");
+                    return Flow::Cancel;
+                };
+                let found = link.iter().find_map(|marker| {
+                    [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]
+                        .iter()
+                        .filter_map(|d| {
+                            let at = [marker[0] + d[0], marker[1] + d[1], marker[2] + d[2]];
+                            quarry_at(&*host, level, at).map(|entity| (at, entity))
+                        })
+                        .next()
+                });
+                let Some((_, entity)) = found else {
+                    feedback(host, "No Quarry next to the markers.");
+                    return Flow::Cancel;
+                };
+                let Some(mut data) = entity.data(&*host) else {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                };
+                let mining = read_mining(&data);
+                write_area(&mut data, &area);
+                write_mining(
+                    &mut data,
+                    &Mining {
+                        energy: mining.energy,
+                        ..Mining::default()
+                    },
+                );
+                if entity.replace_data(host, data).is_err() {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                }
+                feedback(
+                    host,
+                    &format!(
+                        "Quarry linked to {} markers: {} blocks.",
+                        link.len(),
+                        area.len()
+                    ),
+                );
             }
             _ => return Flow::Continue,
         }

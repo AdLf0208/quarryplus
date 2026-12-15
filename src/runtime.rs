@@ -199,6 +199,56 @@ impl Area {
     }
 }
 
+/// Upstream's `markerPlusRange` config default: how far along an axis a
+/// marker's link search looks for the next marker.
+pub const MARKER_RANGE: i32 = 256;
+/// Upstream `Area.assumeY`: a frame shorter than this in Y is extended to it.
+pub const FRAME_MIN_Y_DISTANCE: i32 = 4;
+
+/// The dig area inside a marker frame: upstream `Link.area()` (the min/max
+/// over the linked marker positions) shrunk by one on X and Z (the dig
+/// iterator's interior), with `assumeY` applied to the frame height. A frame
+/// narrower than two blocks on X or Z has no interior and yields `None`, as
+/// upstream's dig iterator is empty there. Fewer than three distinct corners
+/// cannot bound a frame.
+///
+/// Deviation, recorded with the slice: upstream digs down to the `DigMinY`
+/// floor; this port's dig volume is bounded by the frame, the same bounded
+/// choice slice 1 makes with its shaft depth, so the dig bottom is the
+/// frame's lowest marker layer.
+pub fn marker_bounds(corners: &[Pos]) -> Option<Area> {
+    let mut distinct: Vec<Pos> = Vec::new();
+    for corner in corners {
+        if !distinct.contains(corner) {
+            distinct.push(*corner);
+        }
+    }
+    if distinct.len() < 3 {
+        return None;
+    }
+    let mut min = distinct[0];
+    let mut max = distinct[0];
+    for corner in &distinct {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(corner[axis]);
+            max[axis] = max[axis].max(corner[axis]);
+        }
+    }
+    if i64::from(max[0]) - i64::from(min[0]) < 2 || i64::from(max[2]) - i64::from(min[2]) < 2 {
+        return None;
+    }
+    let frame_top = if max[1] - min[1] < FRAME_MIN_Y_DISTANCE {
+        min[1] + FRAME_MIN_Y_DISTANCE
+    } else {
+        max[1]
+    };
+    Area::new(
+        [min[0] + 1, min[1], min[2] + 1],
+        [max[0] - 1, frame_top - 1, max[2] - 1],
+    )
+    .ok()
+}
+
 /// The FE a plain break costs: upstream's no-enchantment formula
 /// `hardness * breakBlockBase`, truncated to whole FE. `None` for an
 /// unbreakable block (negative or infinite hardness). Zero hardness and NaN
@@ -362,6 +412,51 @@ mod tests {
         assert_eq!(area.max[0] - area.min[0] + 1, 2 * MAX_RADIUS + 1);
         assert_eq!(area.max[2] - area.min[2] + 1, 2 * MAX_RADIUS + 1);
         assert_eq!(area.max[1] - area.min[1] + 1, MAX_DEPTH);
+    }
+
+    #[test]
+    fn marker_bounds_derives_the_dig_interior_of_the_frame() {
+        let corners = [[0, 10, 0], [4, 10, 0], [0, 10, 4], [4, 10, 4]];
+        let area = marker_bounds(&corners).expect("a four-corner frame has an interior");
+        assert_eq!(area.min, [1, 10, 1]);
+        // assumeY extends the one-layer frame to minY+4, so the dig top is 13.
+        assert_eq!(area.max, [3, 13, 3]);
+        assert_eq!(area.len(), 3 * 4 * 3);
+        assert!(area.contains([1, 13, 1]));
+        assert!(
+            !area.contains([0, 10, 0]),
+            "the marker corner itself is not dug"
+        );
+        assert!(!area.contains([4, 12, 4]), "the frame shell is not dug");
+    }
+
+    #[test]
+    fn marker_bounds_needs_three_corners_and_an_interior_span() {
+        assert_eq!(marker_bounds(&[]), None);
+        assert_eq!(marker_bounds(&[[0, 10, 0], [4, 10, 4]]), None);
+        // Span of one in X leaves no interior column.
+        assert_eq!(marker_bounds(&[[0, 10, 0], [1, 10, 0], [0, 10, 3]]), None);
+        // Span of one in Z leaves no interior row.
+        assert_eq!(marker_bounds(&[[0, 10, 0], [3, 10, 0], [0, 10, 1]]), None);
+        // Duplicates do not count as corners.
+        let dup = [[0, 10, 0], [0, 10, 0], [3, 10, 0], [0, 10, 3]];
+        let area = marker_bounds(&dup).expect("three distinct corners suffice");
+        assert_eq!(area.min, [1, 10, 1]);
+        assert_eq!(area.max, [2, 13, 2]);
+    }
+
+    #[test]
+    fn marker_bounds_extends_short_frames_in_y_and_keeps_tall_ones() {
+        let short = [[0, 10, 0], [3, 12, 0], [0, 10, 3]];
+        let area = marker_bounds(&short).expect("a short frame still bounds a dig area");
+        assert_eq!(area.min[1], 10);
+        assert_eq!(
+            area.max[1], 13,
+            "distanceY 2 is extended to 4, dig top is one below"
+        );
+        let tall = [[0, 10, 0], [3, 20, 0], [0, 10, 3]];
+        let area = marker_bounds(&tall).expect("a tall frame keeps its height");
+        assert_eq!(area.max[1], 19);
     }
 
     #[test]

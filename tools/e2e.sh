@@ -22,7 +22,11 @@
 #  C  (16,100,0), 1,000 FE, no blocks              -> mined 0 of 27, FE intact
 #     (no-target control);
 #  D  (24,100,0), 1,000 FE, one stone inside and one outside the area -> the
-#     inside one is mined and the outside one stays (out-of-area control).
+#     inside one is mined and the outside one stays (out-of-area control);
+#  E  (29,100,-2), markers at (30,100,-2) (34,100,-2) (30,100,2) (34,100,2)
+#     linked with `/quarryplus link` -> the 3x3x4 interior (36 stone) is the
+#     dig area; the outside column at x=35 stays, and the markers stay
+#     (this port computes linkage on demand and does not consume markers).
 #
 # SELFTEST=1 flips the A assertion (it must FAIL), proving the scenario can
 # fail.
@@ -202,4 +206,44 @@ d_count=$(container_count 24 100 0 minecraft:cobblestone)
 [ "$d_count" = 1 ] || fail "D collected $d_count items, expected 1"
 echo "  inside 25,97,0 -> $d_in; outside 27,97,0 -> $d_out; inventory 1"
 
-echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, and a block outside the area stayed"
+echo "== E: linked markers bound the dig area =="
+overworld "fill 29 97 -3 36 104 3 minecraft:air"
+overworld "setblock 29 100 -2 quarryplus:quarry"
+for m in "30 100 -2" "34 100 -2" "30 100 2" "34 100 2"; do
+    overworld "setblock $m quarryplus:marker"
+done
+overworld "fill 31 100 -1 33 103 1 minecraft:stone"
+overworld "fill 35 100 0 35 103 0 minecraft:stone"
+ctl wait 4
+for m in "30 100 -2" "34 100 -2" "30 100 2" "34 100 2"; do
+    m_name=$(block_name $m)
+    [ "$m_name" = "quarryplus:marker" ] || fail "marker at $m is '$m_name', expected quarryplus:marker"
+    echo "  marker $m -> $m_name"
+done
+say "quarryplus link 30 100 -2"
+ctl wait 4
+link_line=$(ctl messages 10 | jq -r '.chat[]' | grep -m1 'linked to' || true)
+echo "  link: $link_line"
+[ "$link_line" = "Quarry linked to 4 markers: 36 blocks." ] || fail "unexpected link reply '$link_line'"
+expect_info 29 100 -2 "mined 0 of 36"
+say "quarryplus energy 2000 29 100 -2"
+ctl wait 4
+# 36 stone x 37 FE = 1332 FE of 2000; 36 blocks x 4 ticks = 144 ticks.
+ctl wait 220
+expect_info 29 100 -2 "mined 36 of 36"
+expect_info 29 100 -2 "668/10000 FE"
+e_count=$(container_count 29 100 -2 minecraft:cobblestone)
+[ "$e_count" = 36 ] || fail "E's inventory holds $e_count cobblestone, expected 36"
+e_in_top=$(block_name 32 103 0)
+e_in_low=$(block_name 32 100 0)
+e_out_top=$(block_name 35 103 0)
+e_out_low=$(block_name 35 100 0)
+e_marker=$(block_name 30 100 -2)
+[ "$e_in_top" = "minecraft:air" ] || fail "E's interior top is not air (got '$e_in_top')"
+[ "$e_in_low" = "minecraft:air" ] || fail "E's interior bottom is not air (got '$e_in_low')"
+[ "$e_out_top" = "minecraft:stone" ] || fail "E's outside column top changed (got '$e_out_top')"
+[ "$e_out_low" = "minecraft:stone" ] || fail "E's outside column bottom changed (got '$e_out_low')"
+[ "$e_marker" = "quarryplus:marker" ] || fail "E's master marker changed (got '$e_marker')"
+echo "  inside 32,103,0 -> $e_in_top; 32,100,0 -> $e_in_low; outside 35,103,0 -> $e_out_top; 35,100,0 -> $e_out_low; marker 30,100,-2 -> $e_marker; inventory $e_count"
+
+echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, a block outside the area stayed, and linked markers bounded a 36-block dig area that was mined exactly"
