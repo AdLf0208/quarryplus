@@ -15,15 +15,16 @@ mod runtime;
 
 use mod_api::{
     self, BlockEntityPart, BlockEntityRef, BlockEntityTickEvent, BlockEntityTickReply,
-    BlockEntityTicksEvent, BlockPart, Command, CommandArgumentValue, Compound, Flow, Hooks,
-    HostBlockStates, Identifier, ItemKey, ItemStack, LevelRef, ModContainer, ModEnergyBuffer,
-    RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent, ServerHost, Tag,
-    Text,
+    BlockEntityTicksEvent, BlockPart, Command, CommandArgumentValue, CommandSource, Compound, Dist,
+    Flow, Hooks, HostBlockStates, Identifier, ItemKey, ItemStack, LevelRef, ModContainer,
+    ModEnergyBuffer, RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent,
+    ServerHost, Tag, Text,
 };
 
 use runtime::{
-    Area, DEFAULT_DEPTH, DEFAULT_RADIUS, MAX_ENERGY, MINE_TICKS, Mining, Stack as DropStack, Tick,
-    break_cost, drop_plan,
+    Area, DEFAULT_DEPTH, DEFAULT_RADIUS, Examined, INSPECT_RANGE, LEVEL_ADMINS, MAX_ENERGY,
+    MINE_TICKS, Mining, Rights, Stack as DropStack, Tick, break_cost, drop_plan, may_inspect,
+    may_mine, spawn_protection_from,
 };
 
 /// The block and its item.
@@ -150,6 +151,87 @@ fn inventory_summary(items: &[Option<ItemStack>], host: &dyn mod_api::Host) -> S
     }
 }
 
+/// The server's `spawn-protection`, read beside the world directory. A file the server
+/// does not carry falls back to vanilla's 16, the value it uses then.
+fn spawn_protection_radius(host: &dyn ServerHost) -> i32 {
+    let Some(root) = host
+        .world_dir()
+        .and_then(|dir| dir.parent().map(std::path::Path::to_path_buf))
+    else {
+        return runtime::VANILLA_SPAWN_PROTECTION;
+    };
+    match std::fs::read_to_string(root.join("server.properties")) {
+        Ok(text) => spawn_protection_from(&text),
+        Err(_) => runtime::VANILLA_SPAWN_PROTECTION,
+    }
+}
+
+/// Whether `pos` is inside the level's border; no border answer means no refusal.
+fn inside_border(border: Option<[f64; 4]>, pos: runtime::Pos) -> bool {
+    border.is_none_or(|[min_x, min_z, max_x, max_z]| {
+        let x = f64::from(pos[0]);
+        let z = f64::from(pos[2]);
+        x >= min_x && x <= max_x && z >= min_z && z <= max_z
+    })
+}
+
+/// The protection facts for this level. A quarry has no owner, so it never claims an
+/// operator's exemption; on an integrated server spawn protection does not apply.
+fn mining_rights(host: &dyn ServerHost, level: LevelRef) -> Rights {
+    let dedicated = host.dist() == Dist::DedicatedServer;
+    Rights {
+        op: false,
+        may_build: true,
+        inside_border: true,
+        dedicated,
+        spawn_protection: if dedicated {
+            spawn_protection_radius(host)
+        } else {
+            0
+        },
+        spawn: level.respawn_data(host).map(|data| data.pos),
+        in_overworld: level
+            .dimension()
+            .id(host)
+            .is_some_and(|id| id == "minecraft:overworld"),
+    }
+}
+
+/// Whether this command source may read the quarry at `pos`: an operator, or a player
+/// in the same level within [`INSPECT_RANGE`] of the block.
+fn may_read(
+    host: &dyn ServerHost,
+    source: &CommandSource,
+    level: LevelRef,
+    pos: runtime::Pos,
+) -> bool {
+    let op = source.permission().level() >= LEVEL_ADMINS;
+    match source {
+        CommandSource::Player { player, .. } => {
+            let same_level = player.level(host) == Some(level);
+            let distance = player
+                .entity()
+                .position(host)
+                .map(|position| {
+                    let at = [
+                        f64::from(pos[0]) + 0.5,
+                        f64::from(pos[1]) + 0.5,
+                        f64::from(pos[2]) + 0.5,
+                    ];
+                    (0..3)
+                        .map(|axis| (position[axis] - at[axis]).powi(2))
+                        .sum::<f64>()
+                        .sqrt()
+                })
+                .unwrap_or(f64::MAX);
+            may_inspect(op, same_level, distance)
+        }
+        // The console, a command block and a function carry a permission of their own;
+        // none has a body to be near the machine.
+        _ => op,
+    }
+}
+
 /// The block entity's nine slots, read one by one (the SDK publishes no whole-inventory
 /// read for a saved handle).
 fn slots_of(host: &dyn mod_api::Host, entity: BlockEntityRef) -> Vec<Option<ItemStack>> {
@@ -234,6 +316,9 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
         machine.cursor = area.len();
         machine.finished = true;
     }
+    let border = level.world_border(&*host);
+    let rights = mining_rights(host, level);
+    let mut examined = Examined::new();
     loop {
         if machine.finished {
             break;
@@ -242,9 +327,25 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
             machine.finished = true;
             break;
         };
+        // The per-tick budget: a large area full of skipped targets resumes next tick
+        // instead of walking all of it on the server thread.
+        if !examined.try_one() {
+            break;
+        }
         // Wait for a chunk that is not loaded rather than skipping a block the quarry will
         // be able to mine when the chunk comes back.
         if !level.is_loaded(&*host, target) {
+            break;
+        }
+        // The write below is actor-free (`Level.destroyBlock` never asks who is acting),
+        // so the gate a player's own break would pass is applied per target: the world
+        // border and a dedicated server's spawn protection. A protected target stops the
+        // quarry at that block instead of mining around it.
+        let target_rights = Rights {
+            inside_border: inside_border(border, target),
+            ..rights
+        };
+        if !may_mine(target, &target_rights) {
             break;
         }
         let Some(cost) = target_cost(&*host, level, target) else {
@@ -398,6 +499,15 @@ impl Hooks for Mod {
         };
         match literals.as_slice() {
             ["quarryplus", "info"] => {
+                if !may_read(&*host, event.source, level, pos) {
+                    feedback(
+                        host,
+                        &format!(
+                            "You must be an operator or within {INSPECT_RANGE:.0} blocks of the quarry."
+                        ),
+                    );
+                    return Flow::Cancel;
+                }
                 let Some(entity) = quarry_at(&*host, level, pos) else {
                     feedback(host, "No Quarry there.");
                     return Flow::Cancel;

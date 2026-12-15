@@ -25,6 +25,91 @@ pub const DEFAULT_DEPTH: i32 = 8;
 pub const MAX_RADIUS: i32 = 64;
 /// The largest playable depth (the harness command clamps to it).
 pub const MAX_DEPTH: i32 = 256;
+/// How many targets one tick may inspect. A large area full of air or fluid would
+/// otherwise be walked in a single tick; the quarry resumes at the cursor next tick.
+pub const MAX_EXAMINED_PER_TICK: usize = 64;
+/// How far a player without operator permission may be from a quarry to read it.
+pub const INSPECT_RANGE: f64 = 8.0;
+/// `Commands.LEVEL_ADMINS`: a permission level that bypasses the reach check (and,
+/// in vanilla, a dedicated server's spawn protection).
+pub const LEVEL_ADMINS: u8 = 2;
+/// Vanilla's `server.properties` default for `spawn-protection`.
+pub const VANILLA_SPAWN_PROTECTION: i32 = 16;
+
+/// What the game answers about where the quarry may break a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rights {
+    /// The operator whose exemption applies; a quarry has no owner, so false.
+    pub op: bool,
+    /// The acting player may build; a machine's own break does not ask a spectator's.
+    pub may_build: bool,
+    /// The target is inside the level's world border.
+    pub inside_border: bool,
+    /// A dedicated server process; an integrated server has no spawn protection.
+    pub dedicated: bool,
+    /// The server's `spawn-protection` radius, 0 when off.
+    pub spawn_protection: i32,
+    /// The world's shared spawn (Overworld coordinates, as vanilla keeps one).
+    pub spawn: Option<Pos>,
+    /// The target is in the Overworld, the only dimension spawn protection covers.
+    pub in_overworld: bool,
+}
+
+/// Whether a target may be broken: the build permission, the world border and a
+/// dedicated server's spawn protection.
+pub fn may_mine(pos: Pos, rights: &Rights) -> bool {
+    rights.may_build && rights.inside_border && !spawn_protected(pos, rights)
+}
+
+/// `DedicatedServer.isSpawnProtected(pos, player)`: a non-operator inside a positive
+/// `spawn-protection` radius of the Overworld's shared spawn.
+pub fn spawn_protected(pos: Pos, rights: &Rights) -> bool {
+    if !rights.dedicated || rights.op || rights.spawn_protection <= 0 || !rights.in_overworld {
+        return false;
+    }
+    let Some(spawn) = rights.spawn else {
+        return false;
+    };
+    let radius = rights.spawn_protection.max(1);
+    (pos[0] - spawn[0]).abs() <= radius && (pos[2] - spawn[2]).abs() <= radius
+}
+
+/// `server.properties`'s `spawn-protection`, or vanilla's default.
+pub fn spawn_protection_from(properties: &str) -> i32 {
+    properties
+        .lines()
+        .filter_map(|line| line.trim().split_once('='))
+        .find(|(key, _)| key.trim() == "spawn-protection")
+        .and_then(|(_, value)| value.trim().parse::<i32>().ok())
+        .unwrap_or(VANILLA_SPAWN_PROTECTION)
+}
+
+/// Whether a caller may read a quarry's contents: an operator, or a player in the
+/// same level within [`INSPECT_RANGE`] of the block.
+pub fn may_inspect(op: bool, same_level: bool, distance: f64) -> bool {
+    op || (same_level && distance <= INSPECT_RANGE)
+}
+
+/// The per-tick target budget: [`Examined::try_one`] is true while fewer than
+/// [`MAX_EXAMINED_PER_TICK`] targets have been inspected this tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Examined(usize);
+
+impl Examined {
+    /// No target inspected yet.
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    /// Count one target and allow it, or refuse once the budget is spent.
+    pub fn try_one(&mut self) -> bool {
+        if self.0 >= MAX_EXAMINED_PER_TICK {
+            return false;
+        }
+        self.0 += 1;
+        true
+    }
+}
 
 /// The inclusive box of blocks a quarry mines. Upstream's `Area` bounds the
 /// frame and the iterator digs its interior; this slice keeps the dig volume
@@ -430,5 +515,76 @@ mod tests {
         let slots = vec![Some(Stack::new("minecraft:iron_pickaxe", 1, 1)), None];
         let drop = Stack::new("minecraft:iron_pickaxe", 1, 2);
         assert_eq!(drop_plan(&slots, &drop, 1), vec![(1, 1)]);
+    }
+
+    fn rights() -> Rights {
+        Rights {
+            op: false,
+            may_build: true,
+            inside_border: true,
+            dedicated: false,
+            spawn_protection: 0,
+            spawn: Some([0, 64, 0]),
+            in_overworld: true,
+        }
+    }
+
+    #[test]
+    fn an_unprotected_target_may_be_mined() {
+        assert!(may_mine([1000, 64, 1000], &rights()));
+    }
+
+    #[test]
+    fn a_dedicated_servers_spawn_protection_refuses_a_target() {
+        let mut server = rights();
+        server.dedicated = true;
+        server.spawn_protection = 16;
+        assert!(!may_mine([4, 60, 4], &server), "inside the radius");
+        assert!(may_mine([17, 60, 17], &server), "one block outside");
+        let mut op = server;
+        op.op = true;
+        assert!(may_mine([4, 60, 4], &op), "an operator is exempt");
+        let mut off = server;
+        off.spawn_protection = 0;
+        assert!(may_mine([4, 60, 4], &off), "protection off");
+        let mut nether = server;
+        nether.in_overworld = false;
+        assert!(may_mine([4, 60, 4], &nether), "another dimension");
+        let mut border = server;
+        border.inside_border = false;
+        assert!(!may_mine([100, 60, 100], &border), "outside the border");
+    }
+
+    #[test]
+    fn the_spawn_protection_radius_is_the_servers_own() {
+        assert_eq!(spawn_protection_from("spawn-protection=8\n"), 8);
+        assert_eq!(spawn_protection_from("spawn-protection=0\n"), 0);
+        assert_eq!(
+            spawn_protection_from("spawn-protection=abc\n"),
+            VANILLA_SPAWN_PROTECTION
+        );
+        assert_eq!(
+            spawn_protection_from("max-players=20\n"),
+            VANILLA_SPAWN_PROTECTION
+        );
+    }
+
+    #[test]
+    fn an_inspection_needs_an_operator_reach_or_the_same_block() {
+        assert!(may_inspect(true, false, f64::MAX), "an operator");
+        assert!(may_inspect(false, true, 7.0), "a player in reach");
+        assert!(!may_inspect(false, true, 8.5), "out of reach");
+        assert!(!may_inspect(false, false, 1.0), "another level");
+    }
+
+    #[test]
+    fn one_tick_examines_at_most_the_budget() {
+        let mut examined = Examined::new();
+        let mut allowed = 0;
+        while examined.try_one() {
+            allowed += 1;
+        }
+        assert_eq!(allowed, MAX_EXAMINED_PER_TICK);
+        assert!(!examined.try_one(), "the budget never grows");
     }
 }

@@ -535,3 +535,177 @@ The package's own `uses.json` (293 entries) names the surface the glue actually 
 > `runtime.rs` and its 13 tests are unchanged. Version 0.2.0.
 
 Skills: superpowers/using-superpowers,brainstorming,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-port
+
+## Review fixes (2026-11-18)
+
+`var/review-all/1178-quarryplus.md`, all three findings fixed; version **0.2.1** (34,457 B,
+sha256 `d94a780871a921bceed2c8116456bbd5e7d414a17bf564523b68a6b8ad64e7ff`).
+
+- **Protected targets (src/lib.rs:259).** `Level.destroyBlock` is actor-free, so the quarry now
+  applies the gate a player's own break would pass before each `destroy_block`: the level's
+  world border, and on a dedicated server a non-operator's `spawn-protection` radius (read from
+  the server's own `server.properties`, vanilla's 16 when the file lacks it). A quarry has no
+  owner, so it never claims an operator exemption; a protected target stops the quarry there
+  instead of mining around it. Pure rule: `runtime::may_mine`/`spawn_protected`/
+  `spawn_protection_from` with `a_dedicated_servers_spawn_protection_refuses_a_target`,
+  `an_unprotected_target_may_be_mined`, `the_spawn_protection_radius_is_the_servers_own`.
+- **Info disclosure (src/lib.rs:412).** `/quarryplus info` now needs an operator (permission
+  ≥ 2) or a player in the same level within 8 blocks of the block; anyone else gets a generic
+  refusal and no inventory. Pure rule: `runtime::may_inspect`, pinned by
+  `an_inspection_needs_an_operator_reach_or_the_same_block`.
+- **Unbounded per-tick work (src/lib.rs:255).** The skip loop examines at most 64 targets per
+  tick (`runtime::MAX_EXAMINED_PER_TICK`, `Examined`), then resumes next tick at the same cursor;
+  pinned by `one_tick_examines_at_most_the_budget`.
+- `runtime.rs` is no longer byte-identical to the retired bundle (it gained the protection,
+  reach and budget rules and their tests, 25 tests in the crate); the glue still only converts
+  SDK types.
+
+Ladder: `cargo test` 25 passed; `cargo clippy --all-targets -- -D warnings` exit 0;
+`cargo fmt --check` clean; `cargo horizon-mod build` twice byte-identical; `check` and `fits`
+exit 0. In-game: `launcher-game.sh run quarryplus` → `PASS` + `EXIT:0`
+(`ports/_shared/evidence/quarryplus-e2e/e2e-launcher.log`); the same script with
+`GAME=$CONTROL_GAME` → `FAIL` + `EXIT:1` (`…-control.log`).
+
+## Recut to 7ec3f5b (2026-12-15, version 0.2.2)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+Recut-only slice: frozen package **0.2.1, 34,457 B, sha256
+`d94a780871a921bceed2c8116456bbd5e7d414a17bf564523b68a6b8ad64e7ff`** at pin
+`0b14f8acfd97fa2c750e42795249dcc981178ca4` re-cut to campaign pin Horizon
+**`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0` + launcher 0.2.109, bumped to
+**0.2.2**. Evidence: `ports/_shared/evidence/quarryplus/repin-7ec3f5b/`
+(gate log written before any edit/build/e2e).
+
+### Repin audit (first, logged)
+
+- **Uses census** (`uses-census.txt`): the frozen `uses.json` (319 entries:
+  type 149, handle 81, method 34, trait 25, hook 21, part 6, macro 2,
+  capability 1) against recursive id/hash flattening of each pin's
+  `surface.json`: vs `0b14f8a` 319 present-identical / 0 missing / 0 changed;
+  vs `11cd443` (the hop this port never built) the same; vs `7ec3f5b`
+  (854 hooks / 244 traits / 2,031 handles / 1,934 types / 70 functions) the
+  same **319 present-identical, 0 missing, 0 hash-changed**. The move crosses
+  two retired pins with no used-surface loss at either hop.
+- **Enumerated breaking subset** (repin-7ec3f5b.md section 3), touched or not:
+  `entity_inside` both-sides — not used; `living_breathe [air, max]` — not
+  used; `server_list_ping address` v2 — not used; `Block.scaffolding_collision`
+  (new) and `Block.attachment_direction` — `type:Block` is used only through
+  `Block.id`/`.item`/`.properties` (the content declaration), neither field
+  used, and the glue constructs no `Block` literal (`Registrar::block_key`);
+  `GeneralEntityCategory` variants — not used; `SceneBlock.light` — not used;
+  `SpecialModelPart.item_transform` — not used; `PoseOp.Rotate` — not used;
+  `DatapackValue`/`DatapackFieldKind` List/Object — not used. Per-surface
+  verdict: hooks, traits, handles, types, functions, macros, parts and
+  capabilities all **present**; no irreconcilable surface, no
+  `blocked(symbol)` close.
+- **Registry main** (GitLab API, project 89912220): `quarryplus` is ours
+  (`owners = ["AdLf0208"]`, kind `native-mod`, Update route) with only
+  version 0.2.1 published, its sha256 matching the frozen disk bytes.
+  **0.2.2 was unused**; the bump proceeded.
+- **Flip recorded**: `horizon-mod.toml` version 0.2.1 → 0.2.2 and
+  `[native] horizon` `0b14f8a…` → `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`
+  (mixins unchanged); stale fetched `.horizon/sdk` deleted so the tool
+  refetched `7ec3f5b`; `tools/e2e.sh` default `PIN_BIN` `horizon-11cd443` →
+  `horizon-7ec3f5b`. **No `src/` change at all** — runtime carry-over, zero
+  adaptations, no deviation needed (compile, tests and the in-game legs below
+  are the proof). The new package's `uses.json` has 320 entries: the same
+  319 plus tooling-derived `handle:BlockStates::block_entity_type`, nothing
+  removed or hash-changed.
+
+### Package (before/after)
+
+- Before: 0.2.1, **34,457 B**, sha256
+  `d94a780871a921bceed2c8116456bbd5e7d414a17bf564523b68a6b8ad64e7ff` @0b14f8a.
+- After: **0.2.2, 34,479 B, sha256
+  `fd2933a71289ee077459d32675493f6e0d9a779d475728ef34726d4a0369c859`**, 23
+  entries @7ec3f5b (`ports/quarryplus/quarryplus.hmod` in the port root).
+  Forwarded `cargo horizon-mod build` twice, byte-identical (`cmp` clean;
+  `sdk-build1-forwarded.log`, `sdk-build2-forwarded.log`). `Cargo.lock`
+  deleted before each pack (the packed-lock trap above).
+
+### Ladder (forwarded first, Tier R; queue was local 5/5 running, 7–11 waiting)
+
+- Forwarded build ×2 as above (`EXIT:0` both).
+- `cargo test`: first forwarded attempt alone failed fresh `EXIT:101`
+  (SDK absent on the remote sync — `.horizon/` is not synced; logged in
+  `sdk-test-forwarded.log`); retry forwarded in one lease after the
+  materialising `cargo horizon-mod build` passed: **25 passed, 0 failed**,
+  `EXIT:0` (`sdk-test-forwarded2.log`). No scoped-local test was needed.
+- `cargo fmt --check` clean (`FMT_EXIT:0`) and `cargo clippy --all-targets
+  -- -D warnings` clean (`CLIPPY_EXIT:0`, 0 warnings), forwarded
+  (`sdk-clippy-fmt-forwarded.log`).
+- `cargo horizon-mod check quarryplus.hmod`: `native-1/7ec3f5b…/e59da90…`,
+  34,479 B, same sha256, `CHECK_EXIT:0`; `fits --build
+  7ec3f5b46c2cd06bff377e8080bffef3e7edff19`: `7ec3f5b made for`,
+  `FITS_EXIT:0` — forwarded (`sdk-check-fits-forwarded.log`).
+- `verify-sdk-package.py quarryplus`: **1/1 verified**, `EXIT:0`
+  (`verify-sdk-package.log`).
+
+### In-game re-proof on the new bytes (full existing scenario)
+
+Launcher: forwarded attempts logged first — relative-path form `EXIT:127`
+(`launcher-forwarded.log`) and absolute-path form `EXIT:7` far-side
+(`launcher-build-forwarded2.log`: the installed far-side Nightly is not
+`7ec3f5b`, the known `sync_pins` gap). Scoped-local then succeeded with
+`HORIZON_LAUNCHER_OVERRIDE=ports/_shared/bin/launcher-pinbuilt-7ec3f5b/horizon-launcher`:
+`native build nightly-2026-12-13-7ec3f5b on 7ec3f5b: quarryplus 0.2.2`,
+export verified (`launcher-build.log`). One local waiter attempt was killed
+holding no lease (empty log, `PIPE_DONE:143`); the identical-bytes rerun
+above is the recorded attempt. Forwarded e2e also failed fresh
+(`EXPORT_BUILD_EXIT:7`, `e2e-forwarded-attempt.log`), licensing the local
+legs. No screenshot/vision leg exists in this harness (`--headless`); no
+visual claim is made.
+
+Default leg **PASS + EXIT:0** (`e2e-default.log`), every parsed value exact:
+A `Quarry: 1/10000 FE, mined 27 of 27, done, inventory minecraft:cobblestone x27`
+(cube `0,99,0` and `0,97,0` → `minecraft:air`, container cobblestone **27**);
+B `0/10000 FE, mined 0 of 27`, cube still `minecraft:stone`, inventory 0;
+C `1000/10000 FE, mined 0 of 27, done` (FE intact, inventory 0);
+D `963/10000 FE, mined 1 of 27`, inside `25,97,0` → `minecraft:air`, outside
+`27,97,0` → `minecraft:stone`, inventory 1. Setup legs: all four quarries
+`mined 0 of 27` after `area 1 3`.
+
+Counterfactuals **FAIL + EXIT:1**: `SELFTEST=1` flips A's assertion —
+`FAIL: expected /quarryplus info to say 'inventory empty', got 'Quarry:
+1/10000 FE, mined 27 of 27, done, inventory minecraft:cobblestone x27'`
+(`e2e-selftest.log`); control game (`GAME=$CONTROL_GAME`) refuses the id —
+`Unknown block type 'quarryplus:quarry'` ×4, `info` empty,
+`FAIL: expected /quarryplus info to say 'mined 0 of 27', got ''`
+(`e2e-control.log`). B/C/D are in-run controls inside the default PASS.
+(The harness `fail()` now repeats its `FAIL:` line after the 80-line log
+dump so the verdict sits in the log tail the campaign gates read; assertions
+unchanged, and both fail legs were rerun after that one-line harness change
+on the identical package bytes.)
+Coverage rows are unchanged (same slice-1 behaviour and gaps list above);
+this slice re-proved them on the new bytes and added no family. The carried
+recipe still logs its known unresolved-tag ingredient errors at load (gap 8
+above, unchanged).
+
+### Changelog for 0.2.2
+
+> Re-cut from retired pin 0b14f8a to Horizon 7ec3f5b (mixins e59da909
+> unchanged) and bumped 0.2.1 to 0.2.2. No behaviour change and no source
+> change: all 319 used surface entries are present-identical at the new pin
+> and none of the enumerated breaking subset (entity_inside, living_breathe,
+> server_list_ping, Block.scaffolding_collision, GeneralEntityCategory,
+> SceneBlock.light, SpecialModelPart.item_transform) is used. The full
+> existing in-game scenario was re-proven on the new bytes (1,000 FE mines
+> the 3x3x3 cube to 27 cobblestone leaving 1 FE; no-energy, empty-area and
+> out-of-area controls; SELFTEST and unmodded-control legs fail as required).
+
+## Next slice
+
+Frames/markers area — gap 1 above ("No frames or markers. The default area
+is a centred 3 × 3 × 8 box… upstream's marker/frame area … is a later
+slice"). Fits the machines tier: the block-entity tick, area iterator and
+commands already exist; the slice adds marker-defined bounds (upstream
+11 × 11 box whose 9 × 9 interior is dug) behind the existing area state.
+Assertion: define a marker rectangle with a flag-corner column set inside it
+and one stone column outside it, feed 10,000 FE, and read back via
+`/quarryplus info` the exact `mined N of T` plus `ctl block`/`ctl container`
+counts — inside blocks air, the outside column still stone, container count
+equals mined — with a `SELFTEST=1` flip of the mined count failing `EXIT:1`.
+Crafting the quarry (gap 8, the `#quarryplus:markers` recipe) stays out of
+scope until the marker items land with this slice.
