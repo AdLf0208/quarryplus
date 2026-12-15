@@ -23,13 +23,19 @@
 #     (no-target control);
 #  D  (24,100,0), 1,000 FE, one stone inside and one outside the area -> the
 #     inside one is mined and the outside one stays (out-of-area control);
-#  E  (29,100,-2), markers at (30,100,-2) (34,100,-2) (30,100,2) (34,100,2)
-#     linked with `/quarryplus link` -> the 3x3x4 interior (36 stone) is the
-#     dig area; the outside column at x=35 stays, and the markers stay
-#     (this port computes linkage on demand and does not consume markers).
+#  E  (30,100,-1), markers at (30,100,-2) (34,100,-2) (30,100,2) (34,100,2):
+#     the master touches only the quarry's north cell, which upstream
+#     adoption never reads, so first-tick adoption stays out (default area,
+#     mined 0 of 72, markers present) and the `/quarryplus link` fallback
+#     adopts the 3x3x4 interior (36 stone) instead; outside column x=35
+#     stays, markers stay (the fallback route does not consume them);
+#  F  (37,100,-2), its own marker set at (38,100,-2) (42,100,-2) (38,100,2)
+#     (42,100,2) placed before the quarry, NO link command -> first-tick
+#     authentic adoption: mined 36 of 36, former marker cells air, container
+#     cobblestone 36 + marker 4 refund, outside column x=43 stays.
 #
-# SELFTEST=1 flips the A assertion (it must FAIL), proving the scenario can
-# fail.
+# SELFTEST=1 flips F's marker-refund assertion (it must FAIL, naming the
+# observed count), proving the scenario can fail.
 set -euo pipefail
 export LC_ALL=C
 
@@ -163,15 +169,10 @@ a_low=$(block_name 0 97 0)
 [ "$a_air" = "minecraft:air" ] || fail "the top of A's cube is not air (got '$a_air')"
 [ "$a_low" = "minecraft:air" ] || fail "the bottom of A's cube is not air (got '$a_low')"
 echo "  cube 0,99,0 -> $a_air; 0,97,0 -> $a_low"
-if [ "$SELFTEST" = 1 ]; then
-    echo "(selftest: asserting A's inventory is empty)"
-    expect_info 0 100 0 "inventory empty"
-else
-    expect_info 0 100 0 "mined 27 of 27"
-    a_count=$(container_count 0 100 0 minecraft:cobblestone)
-    [ "$a_count" = 27 ] || fail "A's inventory holds $a_count cobblestone, expected 27"
-    echo "  inventory: minecraft:cobblestone x$a_count"
-fi
+expect_info 0 100 0 "mined 27 of 27"
+a_count=$(container_count 0 100 0 minecraft:cobblestone)
+[ "$a_count" = 27 ] || fail "A's inventory holds $a_count cobblestone, expected 27"
+echo "  inventory: minecraft:cobblestone x$a_count"
 
 echo "== B: no FE leaves the cube untouched (control) =="
 expect_info 8 100 0 "mined 0 of 27"
@@ -206,33 +207,36 @@ d_count=$(container_count 24 100 0 minecraft:cobblestone)
 [ "$d_count" = 1 ] || fail "D collected $d_count items, expected 1"
 echo "  inside 25,97,0 -> $d_in; outside 27,97,0 -> $d_out; inventory 1"
 
-echo "== E: linked markers bound the dig area =="
+echo "== E: north-cell markers do not adopt; the link fallback bounds the area =="
 overworld "fill 29 97 -3 36 104 3 minecraft:air"
-overworld "setblock 29 100 -2 quarryplus:quarry"
 for m in "30 100 -2" "34 100 -2" "30 100 2" "34 100 2"; do
     overworld "setblock $m quarryplus:marker"
 done
+# The quarry at (30,100,-1) sees the master only in its north cell, which
+# upstream adoption never reads: first tick keeps the default 3x3x8 area.
+overworld "setblock 30 100 -1 quarryplus:quarry"
 overworld "fill 31 100 -1 33 103 1 minecraft:stone"
 overworld "fill 35 100 0 35 103 0 minecraft:stone"
-ctl wait 4
+ctl wait 6
 for m in "30 100 -2" "34 100 -2" "30 100 2" "34 100 2"; do
     m_name=$(block_name $m)
-    [ "$m_name" = "quarryplus:marker" ] || fail "marker at $m is '$m_name', expected quarryplus:marker"
+    [ "$m_name" = "quarryplus:marker" ] || fail "marker at $m is '$m_name', expected quarryplus:marker (tick adoption must not consume it)"
     echo "  marker $m -> $m_name"
 done
+expect_info 30 100 -1 "mined 0 of 72"
 say "quarryplus link 30 100 -2"
 ctl wait 4
 link_line=$(ctl messages 10 | jq -r '.chat[]' | grep -m1 'linked to' || true)
 echo "  link: $link_line"
 [ "$link_line" = "Quarry linked to 4 markers: 36 blocks." ] || fail "unexpected link reply '$link_line'"
-expect_info 29 100 -2 "mined 0 of 36"
-say "quarryplus energy 2000 29 100 -2"
+expect_info 30 100 -1 "mined 0 of 36"
+say "quarryplus energy 2000 30 100 -1"
 ctl wait 4
 # 36 stone x 37 FE = 1332 FE of 2000; 36 blocks x 4 ticks = 144 ticks.
 ctl wait 220
-expect_info 29 100 -2 "mined 36 of 36"
-expect_info 29 100 -2 "668/10000 FE"
-e_count=$(container_count 29 100 -2 minecraft:cobblestone)
+expect_info 30 100 -1 "mined 36 of 36"
+expect_info 30 100 -1 "668/10000 FE"
+e_count=$(container_count 30 100 -1 minecraft:cobblestone)
 [ "$e_count" = 36 ] || fail "E's inventory holds $e_count cobblestone, expected 36"
 e_in_top=$(block_name 32 103 0)
 e_in_low=$(block_name 32 100 0)
@@ -246,4 +250,44 @@ e_marker=$(block_name 30 100 -2)
 [ "$e_marker" = "quarryplus:marker" ] || fail "E's master marker changed (got '$e_marker')"
 echo "  inside 32,103,0 -> $e_in_top; 32,100,0 -> $e_in_low; outside 35,103,0 -> $e_out_top; 35,100,0 -> $e_out_low; marker 30,100,-2 -> $e_marker; inventory $e_count"
 
-echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, a block outside the area stayed, and linked markers bounded a 36-block dig area that was mined exactly"
+echo "== F: authentic adoption at first tick, no link command =="
+overworld "fill 36 97 -3 44 104 3 minecraft:air"
+for m in "38 100 -2" "42 100 -2" "38 100 2" "42 100 2"; do
+    overworld "setblock $m quarryplus:marker"
+done
+# Interior stone first, quarry last: adoption fires on the first tick, and
+# a quarry ticking over still-air targets would skip them all to done
+# before the fill landed (measured on the first F run).
+overworld "fill 39 100 -1 41 103 1 minecraft:stone"
+overworld "fill 43 100 0 43 103 0 minecraft:stone"
+# West of the master: the master's cell is this quarry's east neighbour,
+# the clockwise cell for a north-facing quarry, so adoption must fire.
+overworld "setblock 37 100 -2 quarryplus:quarry"
+ctl wait 8
+for m in "38 100 -2" "42 100 -2" "38 100 2" "42 100 2"; do
+    m_name=$(block_name $m)
+    [ "$m_name" = "minecraft:air" ] || fail "former marker at $m is '$m_name', expected minecraft:air (consumed by adoption)"
+    echo "  former marker $m -> $m_name"
+done
+expect_info 37 100 -2 "mined 0 of 36"
+say "quarryplus energy 2000 37 100 -2"
+ctl wait 4
+ctl wait 220
+expect_info 37 100 -2 "mined 36 of 36"
+expect_info 37 100 -2 "668/10000 FE"
+f_cobble=$(container_count 37 100 -2 minecraft:cobblestone)
+[ "$f_cobble" = 36 ] || fail "F's inventory holds $f_cobble cobblestone, expected 36"
+f_marker=$(container_count 37 100 -2 quarryplus:marker)
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting F's marker refund is empty)"
+    [ "$f_marker" = 0 ] || fail "F's inventory holds $f_marker markers, expected 0 (selftest flip; observed container marker count $f_marker)"
+else
+    [ "$f_marker" = 4 ] || fail "F's inventory holds $f_marker markers, expected the 4-marker refund"
+fi
+f_in=$(block_name 40 103 0)
+f_out=$(block_name 43 103 0)
+[ "$f_in" = "minecraft:air" ] || fail "F's interior top is not air (got '$f_in')"
+[ "$f_out" = "minecraft:stone" ] || fail "F's outside column changed (got '$f_out')"
+echo "  inside 40,103,0 -> $f_in; outside 43,103,0 -> $f_out; inventory cobblestone $f_cobble + marker $f_marker"
+
+echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, a block outside the area stayed, linked markers bounded a fallback dig area, and authentic first-tick adoption consumed the markers, refunded 4, and mined exactly 36"

@@ -249,6 +249,58 @@ pub fn marker_bounds(corners: &[Pos]) -> Option<Area> {
     .ok()
 }
 
+/// A block facing, as the serialized block state names it. Only the four
+/// horizontal facings can adopt a marker link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Facing {
+    North,
+    South,
+    East,
+    West,
+    Up,
+    Down,
+}
+
+impl Facing {
+    /// The facing a serialized state name (`facing=north`) denotes.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "north" => Some(Self::North),
+            "south" => Some(Self::South),
+            "east" => Some(Self::East),
+            "west" => Some(Self::West),
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            _ => None,
+        }
+    }
+
+    /// The neighbour offsets upstream checks at placement, in upstream's
+    /// order: opposite, counter-clockwise, clockwise
+    /// (`QuarryBlock.setPlacedBy`). `None` for the vertical facings.
+    pub const fn adoption_offsets(self) -> Option<[Pos; 3]> {
+        Some(match self {
+            Self::North => [[0, 0, 1], [-1, 0, 0], [1, 0, 0]],
+            Self::South => [[0, 0, -1], [1, 0, 0], [-1, 0, 0]],
+            Self::East => [[-1, 0, 0], [0, 0, 1], [0, 0, -1]],
+            Self::West => [[1, 0, 0], [0, 0, -1], [0, 0, 1]],
+            Self::Up | Self::Down => return None,
+        })
+    }
+}
+
+/// Whether any linked marker sits in one of `quarry`'s adoption cells for
+/// `facing`: upstream adopts only from the facing's opposite and side
+/// neighbours, never from the cell the quarry faces.
+pub fn adoptable_link(quarry: Pos, facing: Facing, link: &[Pos]) -> bool {
+    let Some(offsets) = facing.adoption_offsets() else {
+        return false;
+    };
+    offsets
+        .iter()
+        .any(|o| link.contains(&[quarry[0] + o[0], quarry[1] + o[1], quarry[2] + o[2]]))
+}
+
 /// The FE a plain break costs: upstream's no-enchantment formula
 /// `hardness * breakBlockBase`, truncated to whole FE. `None` for an
 /// unbreakable block (negative or infinite hardness). Zero hardness and NaN
@@ -457,6 +509,68 @@ mod tests {
         let tall = [[0, 10, 0], [3, 20, 0], [0, 10, 3]];
         let area = marker_bounds(&tall).expect("a tall frame keeps its height");
         assert_eq!(area.max[1], 19);
+    }
+
+    #[test]
+    fn north_facing_adoption_cells_are_opposite_counter_clockwise_clockwise() {
+        assert_eq!(
+            Facing::North.adoption_offsets(),
+            Some([[0, 0, 1], [-1, 0, 0], [1, 0, 0]])
+        );
+        assert_eq!(
+            Facing::South.adoption_offsets(),
+            Some([[0, 0, -1], [1, 0, 0], [-1, 0, 0]])
+        );
+        assert_eq!(
+            Facing::East.adoption_offsets(),
+            Some([[-1, 0, 0], [0, 0, 1], [0, 0, -1]])
+        );
+        assert_eq!(
+            Facing::West.adoption_offsets(),
+            Some([[1, 0, 0], [0, 0, -1], [0, 0, 1]])
+        );
+        assert_eq!(Facing::Up.adoption_offsets(), None);
+        assert_eq!(Facing::Down.adoption_offsets(), None);
+    }
+
+    #[test]
+    fn adoption_needs_a_linked_marker_in_a_facing_cell() {
+        let quarry = [29, 100, -2];
+        // East cell: the clockwise neighbour for a north-facing quarry.
+        assert!(adoptable_link(quarry, Facing::North, &[[30, 100, -2]]));
+        // South (opposite) and West (counter-clockwise) cells adopt too.
+        assert!(adoptable_link(quarry, Facing::North, &[[29, 100, -1]]));
+        assert!(adoptable_link(quarry, Facing::North, &[[28, 100, -2]]));
+        // The north cell is the quarry's own facing side: upstream never
+        // adopts from there, and an empty or far link never adopts.
+        assert!(!adoptable_link(quarry, Facing::North, &[[29, 100, -3]]));
+        assert!(!adoptable_link(quarry, Facing::North, &[[40, 100, -2]]));
+        assert!(!adoptable_link(quarry, Facing::North, &[]));
+        assert!(!adoptable_link(
+            quarry,
+            Facing::Up,
+            &[[30, 100, -2], [29, 101, -2]]
+        ));
+    }
+
+    #[test]
+    fn facing_names_parse_and_unknown_names_do_not() {
+        assert_eq!(Facing::from_name("north"), Some(Facing::North));
+        assert_eq!(Facing::from_name("south"), Some(Facing::South));
+        assert_eq!(Facing::from_name("east"), Some(Facing::East));
+        assert_eq!(Facing::from_name("west"), Some(Facing::West));
+        assert_eq!(Facing::from_name("up"), Some(Facing::Up));
+        assert_eq!(Facing::from_name("down"), Some(Facing::Down));
+        assert_eq!(Facing::from_name("sideways"), None);
+    }
+
+    #[test]
+    fn the_marker_refund_merges_like_any_drop() {
+        let slots = vec![Some(Stack::new("quarryplus:marker", 60, 0)), None];
+        let refund = Stack::new("quarryplus:marker", 4, 0);
+        assert_eq!(drop_plan(&slots, &refund, 64), vec![(0, 4)]);
+        let full = vec![Some(Stack::new("quarryplus:marker", 64, 0))];
+        assert_eq!(drop_plan(&full, &refund, 64), Vec::new());
     }
 
     #[test]

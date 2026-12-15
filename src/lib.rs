@@ -22,9 +22,9 @@ use mod_api::{
 };
 
 use runtime::{
-    Area, DEFAULT_DEPTH, DEFAULT_RADIUS, Examined, INSPECT_RANGE, LEVEL_ADMINS, MARKER_RANGE,
-    MAX_ENERGY, MINE_TICKS, Mining, Rights, Stack as DropStack, Tick, break_cost, drop_plan,
-    marker_bounds, may_inspect, may_mine, spawn_protection_from,
+    Area, DEFAULT_DEPTH, DEFAULT_RADIUS, Examined, Facing, INSPECT_RANGE, LEVEL_ADMINS,
+    MARKER_RANGE, MAX_ENERGY, MINE_TICKS, Mining, Rights, Stack as DropStack, Tick, adoptable_link,
+    break_cost, drop_plan, marker_bounds, may_inspect, may_mine, spawn_protection_from,
 };
 
 /// The block and its item.
@@ -282,6 +282,74 @@ fn scan_marker(
     None
 }
 
+/// The facing the state at `pos` serializes to (`[facing=north,…]`), read
+/// through the block-state string the SDK publishes.
+fn facing_of(host: &dyn mod_api::Host, level: LevelRef, pos: runtime::Pos) -> Option<Facing> {
+    let state = level.block_state(host, pos)?;
+    let text = host.block_state_string(state)?;
+    let value = text.split("facing=").nth(1)?;
+    let name = value.split([',', ']']).next()?;
+    Facing::from_name(name)
+}
+
+/// First-tick marker adoption, upstream's placement-time rule moved to the
+/// first tick (the port never reads placed facing at placement time, and a
+/// tick has the mutable inventory the refund needs): a linked marker set
+/// touching this quarry's facing cells bounds its dig area, the linked
+/// marker blocks are consumed, and one marker item per consumed marker is
+/// refunded into the nine slots. `None` leaves the default area in place.
+fn try_adopt_markers(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    quarry: runtime::Pos,
+    items: &mut [Option<ItemStack>],
+) -> Option<Area> {
+    let facing = facing_of(&*host, level, quarry)?;
+    let offsets = facing.adoption_offsets()?;
+    let mut master = None;
+    for offset in offsets {
+        let cell = [
+            quarry[0] + offset[0],
+            quarry[1] + offset[1],
+            quarry[2] + offset[2],
+        ];
+        if block_id(&*host, level, cell).as_deref() == Some(MARKER) {
+            master = Some(cell);
+            break;
+        }
+    }
+    let master = master?;
+    let x_marker = scan_marker(&*host, level, master, 0)?;
+    let z_marker = scan_marker(&*host, level, master, 2)?;
+    let corner =
+        scan_marker(&*host, level, x_marker, 2).or_else(|| scan_marker(&*host, level, z_marker, 0));
+    let mut link = vec![master, x_marker, z_marker];
+    if let Some(corner) = corner {
+        link.push(corner);
+    }
+    if !adoptable_link(quarry, facing, &link) {
+        return None;
+    }
+    let area = marker_bounds(&link)?;
+    let mut consumed = 0u32;
+    for marker in &link {
+        if level
+            .destroy_block(&mut *host, *marker, false, None, false)
+            .is_ok()
+        {
+            consumed += 1;
+        }
+    }
+    if consumed > 0
+        && let Some(key) = item_key(&*host, MARKER)
+    {
+        let mut stack = ItemStack::of(key);
+        let _ = stack.set_count(consumed);
+        let _ = store_drop(&*host, items, stack);
+    }
+    Some(area)
+}
+
 /// The quarry block entity at `pos`, if the block there is ours.
 fn quarry_at(
     host: &dyn mod_api::Host,
@@ -332,8 +400,20 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
     let area = match read_area(&event.entity.nbt) {
         Some(area) => area,
         None => {
-            let area = Area::default_at(pos, DEFAULT_RADIUS, DEFAULT_DEPTH);
+            // Fresh block entity: adopt a linked marker set touching this
+            // quarry's facing cells (consuming the markers and refunding
+            // them into the slots), upstream's placement-time rule at first
+            // tick. The one-shot `adopted` flag is written either way, so
+            // markers placed later never adopt — upstream adopts only at
+            // placement; `/quarryplus link` remains the fallback route.
+            let area = if int(&event.entity.nbt, "adopted").unwrap_or(0) == 0 {
+                try_adopt_markers(host, level, pos, &mut event.entity.items)
+                    .unwrap_or_else(|| Area::default_at(pos, DEFAULT_RADIUS, DEFAULT_DEPTH))
+            } else {
+                Area::default_at(pos, DEFAULT_RADIUS, DEFAULT_DEPTH)
+            };
             write_area(&mut event.entity.nbt, &area);
+            put(&mut event.entity.nbt, "adopted", 1);
             changed = true;
             area
         }
@@ -598,6 +678,7 @@ impl Hooks for Mod {
                 let area = Area::default_at(pos, *radius, *depth);
                 let mining = read_mining(&data);
                 write_area(&mut data, &area);
+                put(&mut data, "adopted", 1);
                 write_mining(
                     &mut data,
                     &Mining {
@@ -658,6 +739,7 @@ impl Hooks for Mod {
                 };
                 let mining = read_mining(&data);
                 write_area(&mut data, &area);
+                put(&mut data, "adopted", 1);
                 write_mining(
                     &mut data,
                     &Mining {

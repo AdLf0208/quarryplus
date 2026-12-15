@@ -1,6 +1,6 @@
 id = "quarryplus"
 name = "QuarryPlus"
-version = "0.2.3"
+version = "0.2.4"
 description = """Adds machines to make a big hole in your world. This slice is the Quarry: a bounded
 3 x 3 shaft dug from the top down, a 10,000 FE buffer that pays 25 FE per point of block hardness, and
 a nine-slot inventory that keeps the drops. Each target passes the server's protection rules (the

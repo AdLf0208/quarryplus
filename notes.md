@@ -76,14 +76,14 @@ Implemented: the Quarry block, its FE buffer, the bounded top-down shaft, the
 per-block FE cost, the nine-slot collected-drop inventory, the commands, and
 the carried block/item/recipe/loot/lang/models/textures/pickaxe tag.
 
-1. **Markers landed in 0.2.3 in a bounded subset; frames have not.** The
-   normal marker block/item/recipe and `/quarryplus link` bounds adoption
-   exist (see `## Frames/markers (2026-12-15, version 0.2.3)`), but there is
-   no marker block entity or consumption, no placement-time adoption, no
-   flexible/chunk markers, and the quarry does not build frame blocks
-   (`MAKE_FRAME`). The default area remains a centred 3 × 3 × 8 box, settable
-   per block; upstream's 9 × 9 default interior dug to
-   `minBuildHeight + 1` is still not implemented.
+1. **Markers landed in 0.2.3–0.2.4 in a bounded subset; frames have not.**
+   The normal marker block/item/recipe, `/quarryplus link` bounds adoption
+   and first-tick authentic adoption with consumption+refund exist (see the
+   frames/markers and authentic-linkage sections), but there is no marker
+   block entity or connected status, no flexible/chunk markers, and the
+   quarry does not build frame blocks (`MAKE_FRAME`). The default area
+   remains a centred 3 × 3 × 8 box, settable per block; upstream's 9 × 9
+   default interior dug to `minBuildHeight + 1` is still not implemented.
 2. **No mining animation.** Upstream moves an animated head at 1 FE/block and
    breaks on arrival; this port charges the whole break at the end of a fixed
    four-tick budget.
@@ -842,3 +842,90 @@ slot-write surface (`block_entity_set_item_slot`, needs a transaction) and
 whether adoption on first tick matches upstream placement adjacency for a
 north-facing quarry (gap 6); if placement facing stays unreadable, the tick
 scan is the recorded deviation and the refund is the part that lands.
+
+## Authentic linkage (2026-12-15, version 0.2.4)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+Gate first (`gate-authenticlinkage.txt`, before any edit; upstream re-cloned
+at v21.1.165 and deleted again after findings). Upstream adoption is
+placement-time only (`QuarryBlock.java:103-150`: facing from placed state
+:108, opposite/CCW/CW neighbour cells :110-116, `assumeY` :125, consume +
+refund :143-145; linkage exists only after a marker right-click connects
+it, `NormalMarker block/entity` tryConnect). Transaction verdict:
+`block_entity_set_item_slot` exists and needs a `Transaction`
+(`host/block_entities.rs:176-182`; obtainable via
+`host.transaction_current()`, `host/mod_state.rs:52`, as actuallyadditions
+uses it), but it is **not needed**: first-tick adoption refunds through the
+tick event's mutable `items` vec via the existing `store_drop`. Facing is
+readable via `host.block_state_string(state)` (`[facing=north,…]`, parsed by
+the pure `Facing::from_name`). `on_block_placed_by` exists (ItemPart-scoped)
+but fires only for item placement — `/setblock` bypasses it — so adoption
+sits at **first tick**: fresh BE only, one-shot `adopted` NBT flag written
+either way (markers placed later never adopt, upstream placement-only
+semantics; one-tick delay is the recorded deviation). Consume route is
+`LevelRef::destroy_block(drop=false, collect=false)` per linked marker;
+refund counts only successful destroys.
+
+Pure rules (`Facing::adoption_offsets`, `adoptable_link`): upstream cell
+order opposite/CCW/CW per facing (north = S/W/E), vertical facings adopt
+nothing, the quarry's own facing cell never adopts. Glue interplay:
+`/quarryplus link` stays the fallback — it ignores the flag, overwrites the
+area and still does not consume markers (after tick adoption consumed
+them, `/link` on a former master answers `No Marker there.`); `/area` and
+`/link` also write `adopted=1`. Phase E is now the wrong-facing
+differential: its quarry (30,100,-1) touches the master only in its north
+cell, so tick adoption stays out (`mined 0 of 72`, markers present) and the
+fallback link adopts 36. The SELFTEST flip moved A→F (F asserts marker
+count 0 under SELFTEST, failing with the observed count named).
+
+Evidence (0.2.4, 43,112 B, sha256
+`3bfa5fb15a26c1e20eca7f748fdeecc03dccbcda7ad830bb25f840c29f7619ba`):
+TDD red forwarded `EXIT:101` → **32 passed** (28 baseline + 4 new);
+fmt/clippy clean (one collapsible-if fixed); build ×2 byte-identical;
+check/fits full pin; verify-sdk-package 1/1 — forwarded. Launcher:
+released 0.2.110 primary, forwarded attempts logged fresh-failed
+(`EXIT:7`, `EXPORT_BUILD_EXIT:7`), local released build succeeded with no
+override. Default A–F PASS + EXIT:0: E differential exact (`mined 0 of 72`
+→ link → `mined 36 of 36`, markers present); F with **no link command**:
+former markers `(38,100,-2)(42,100,-2)(38,100,2)(42,100,2)` → `minecraft:air`
+each, `info(37,100,-2): Quarry: 668/10000 FE, mined 36 of 36, done,
+inventory quarryplus:marker x4, minecraft:cobblestone x36`, inside air,
+outside `43,103,0` stone — container cobblestone 36 + marker 4 exact. One
+named identical-bytes rerun: the first F run placed the quarry before the
+interior fill and tick-skipped 36 air targets to done (adoption itself had
+worked: cells air, refund x4); harness order fixed (stone before quarry),
+assertions unchanged. SELFTEST=1 FAIL + EXIT:1 at F: `F's inventory holds
+4 markers, expected 0 (selftest flip; observed container marker count 4)`.
+CONTROL_GAME FAIL + EXIT:1 unknown-id. Craft probe PASS + EXIT:0 on the
+same bytes (both recipes craft exact, as in 0.2.3).
+
+Coverage updates: marker consumption/refund — tested (Phase F);
+placement-equivalent adoption — tested at first tick (deviation above);
+wrong-facing gate — tested (Phase E differential + unit edges);
+flexible/chunk markers — still not ported; frame-block construction —
+still not ported.
+
+### Changelog for 0.2.4
+
+> Authentic marker linkage: a quarry placed next to a linked marker set
+> adopts its bounds at first tick with no command, consumes the linked
+> markers and refunds one marker item per marker into its inventory. The
+> /quarryplus link command stays as the fallback route and does not
+> consume markers.
+
+## Next slice
+
+Frame construction (`MAKE_FRAME`) — gap 1's remaining half above. Upstream
+builds the frame perimeter blocks itself at 15 FE/block before digging
+(`QuarryEntity` MAKE_FRAME state, `Area.quarryFramePosIterator`). Assertion:
+adopt a marker frame (Phase F geometry) and read back, before any digging,
+that the frame perimeter cells hold `quarryplus:frame` blocks, FE dropped by
+exactly 15 per frame block placed, info total unchanged at the interior
+count, and a second quarry with no FE builds no frame (energy gate) — with a
+`SELFTEST=1` flip of the frame-block count failing EXIT:1. Gate first: a
+frame block content declaration (upstream `frame` block, damming state for
+fluids is pump-scope and stays out), the frame iterator's exact cell set
+(`Area.java:147-245`, corners/edges per Y layer), and whether frame cells
+inside the dig interior's shell may be destroyed by setblock routes the SDK
+publishes for tick-time block writes.
