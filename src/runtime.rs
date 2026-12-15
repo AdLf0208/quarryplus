@@ -354,6 +354,53 @@ pub fn adoptable_link(quarry: Pos, facing: Facing, link: &[Pos]) -> bool {
         .any(|o| link.contains(&[quarry[0] + o[0], quarry[1] + o[1], quarry[2] + o[2]]))
 }
 
+/// The placement-derived default bounds for a quarry at `pos` facing
+/// `facing`: upstream's static area (`QuarryBlock.setPlacedBy` else-branch:
+/// base behind the quarry, corners ±5 across and +10 behind, up 4), as
+/// `(dig, frame)`. The frame is 11×5×11; the dig interior is its 9×9
+/// column over the frame's lower four layers.
+///
+/// Deviation, recorded with the slice: upstream digs from `minY-1` down to
+/// `DigMinY` (the level's lowest buildable Y + 1, readable here via
+/// `level.dimension_type().min_y`); this port keeps its bounded-depth dig
+/// (frame height − 1 layers, the same choice marker digs make), so the
+/// interior total is 9×9×4. Vertical facings have no placement area.
+pub fn placement_bounds(quarry: Pos, facing: Facing) -> Option<(Area, Area)> {
+    let [opposite, counter_clockwise, clockwise] = facing.adoption_offsets()?;
+    let base = [
+        quarry[0] + opposite[0],
+        quarry[1] + opposite[1],
+        quarry[2] + opposite[2],
+    ];
+    let corner1 = [
+        base[0] + clockwise[0] * 5,
+        base[1] + 4,
+        base[2] + clockwise[2] * 5,
+    ];
+    let corner2 = [
+        base[0] + counter_clockwise[0] * 5 + opposite[0] * 10,
+        base[1],
+        base[2] + counter_clockwise[2] * 5 + opposite[2] * 10,
+    ];
+    let frame_min = [
+        corner1[0].min(corner2[0]),
+        corner1[1].min(corner2[1]),
+        corner1[2].min(corner2[2]),
+    ];
+    let frame_max = [
+        corner1[0].max(corner2[0]),
+        corner1[1].max(corner2[1]),
+        corner1[2].max(corner2[2]),
+    ];
+    let frame = Area::new(frame_min, frame_max).ok()?;
+    let dig = Area::new(
+        [frame_min[0] + 1, frame_min[1], frame_min[2] + 1],
+        [frame_max[0] - 1, frame_max[1] - 1, frame_max[2] - 1],
+    )
+    .ok()?;
+    Some((dig, frame))
+}
+
 /// The FE a plain break costs: upstream's no-enchantment formula
 /// `hardness * breakBlockBase`, truncated to whole FE. `None` for an
 /// unbreakable block (negative or infinite hardness). Zero hardness and NaN
@@ -668,6 +715,39 @@ mod tests {
         assert_eq!(frame_charge(659, &pending), None);
         assert_eq!(frame_charge(660, &pending), Some(660));
         assert_eq!(frame_charge(0, &[]), Some(0));
+    }
+
+    #[test]
+    fn placement_bounds_north_is_the_11x5x11_frame_with_9x9_interior() {
+        let (dig, frame) =
+            placement_bounds([60, 100, 0], Facing::North).expect("a north quarry bounds an area");
+        assert_eq!(frame.min, [55, 100, 1]);
+        assert_eq!(frame.max, [65, 104, 11]);
+        assert_eq!(dig.min, [56, 100, 2]);
+        assert_eq!(dig.max, [64, 103, 10]);
+        assert_eq!(dig.len(), 9 * 4 * 9);
+        assert_eq!(frame_cells(&dig).len(), 92);
+    }
+
+    #[test]
+    fn placement_bounds_rotate_with_facing() {
+        let (dig, frame) =
+            placement_bounds([60, 100, 0], Facing::South).expect("a south quarry bounds an area");
+        assert_eq!(frame.min, [55, 100, -11]);
+        assert_eq!(frame.max, [65, 104, -1]);
+        assert_eq!(dig.len(), 324);
+        let (dig, frame) =
+            placement_bounds([60, 100, 0], Facing::East).expect("an east quarry bounds an area");
+        assert_eq!(frame.min, [49, 100, -5]);
+        assert_eq!(frame.max, [59, 104, 5]);
+        assert_eq!(dig.len(), 324);
+        let (dig, frame) =
+            placement_bounds([60, 100, 0], Facing::West).expect("a west quarry bounds an area");
+        assert_eq!(frame.min, [61, 100, -5]);
+        assert_eq!(frame.max, [71, 104, 5]);
+        assert_eq!(dig.len(), 324);
+        assert_eq!(placement_bounds([60, 100, 0], Facing::Up), None);
+        assert_eq!(placement_bounds([60, 100, 0], Facing::Down), None);
     }
 
     #[test]

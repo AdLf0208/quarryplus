@@ -81,9 +81,11 @@ the carried block/item/recipe/loot/lang/models/textures/pickaxe tag.
    and first-tick authentic adoption with consumption+refund exist (see the
    frames/markers and authentic-linkage sections), but there is no marker
    block entity or connected status, no flexible/chunk markers, and frame
-   construction covers marker-adopted areas only (0.2.5). The default area
-   remains a centred 3 × 3 × 8 box, settable per block; upstream's 9 × 9
-   default interior dug to `minBuildHeight + 1` is still not implemented.
+   construction covers marker-adopted and placement-default areas (0.2.5–
+   0.2.6). The placement default is upstream's 11 × 11 × 5 frame / 9 × 9
+   interior, but dug only over the frame's four layers (bounded floor)
+   instead of down to `minBuildHeight + 1`; the centred 3 × 3 × 8 shaft
+   survives only as the `/area` command's shape.
 2. **No mining animation.** Upstream moves an animated head at 1 FE/block and
    breaks on arrival; this port charges the whole break at the end of a fixed
    four-tick budget.
@@ -1026,3 +1028,88 @@ marker-derived bounds. Gate first: `DigMinY` depth policy for the port
 frame construction for static default areas (frame_pending for non-marker
 areas — the interaction this slice deferred), and the serpentine dig order
 vs the port's top-down order for the large interior.
+
+## Default placement area (2026-12-15, version 0.2.6)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+Gate first (`gate-defaultarea.txt`, before any edit; upstream re-cloned at
+v21.1.165, deleted after findings). Upstream default: `QuarryBlock.java:117-124`
+(base behind quarry, corners ±5 across/+10 behind/up 4) → 11×5×11 frame for
+north facing, `assumeY` no-op at distance 4; dig interior strict 9×9
+(`Area.java:57-63,140-145`), dig layers from `minY-1` (digFromMaxY default
+false, `QuarryConfigLoader.java:119`) down to `DigMinY` =
+`level.getMinBuildHeight() + 1` (`DigMinY.java`), serpentine per layer
+(`Area.java:247-289`). Frame cells for the static area: same MAKE_FRAME
+route as marker areas (92 cells at 15 FE = 1380 FE for this frame).
+Verdicts: level-height read **present** (`level.dimension_type().min_y`,
+`host/levels.rs:631`) but the bounded-floor deviation is retained (dig =
+frame's lower 4 layers, T = 324; upstream at harness height would dig
+163 layers to the floor — both deviations recorded, read available for a
+future slice); dig order stays port top-down (totals/FE invariant,
+partial-stop order differs — recorded); static-area framing reuses the
+0.2.5 `frame_pending` tick step. Landed at gate: centred `default_at`
+3×3×8 on non-adopted fresh tick, frame owed only on adoption.
+
+Landed: pure `placement_bounds(quarry, facing) -> Option<(dig, frame)>`
+(corners from the existing adoption offsets; vertical facings → `None` →
+legacy centred default, no frame owed). Fresh tick: adoption first
+(unchanged), else placement bounds with `frame_pending=1`. `/area` and
+`/link` still clear pending+framed, so A–E numbers are intact (fresh tick
+at 0 FE builds no frame; commands overwrite before any FE is fed in A–D/E).
+F/G unchanged as differential (F final 8 FE, G 660/44 census exact).
+
+Evidence (0.2.6, 48,466 B, sha256
+`9475e2c5c086b066f64a8f91e6a7bbe781bf6a9ddb1f3626386aad3ceda26274`):
+TDD red forwarded `EXIT:101` → **37 passed** (35 baseline + 2 placement:
+north exact boxes + rotations/vertical; one East/West test expectation
+hand-corrected to the upstream formula before green). Fmt/clippy clean;
+build ×2 byte-identical; check/fits full pin; verify-sdk-package 1/1.
+Launcher released 0.2.110 primary: forwarded build succeeded far-side
+(`launcher-build-forwarded.log`, `native build … quarryplus 0.2.6`, no
+override); all e2e legs then ran **forwarded** via `build-slot.sh e2e`
+(`EXPORT_BUILD_EXIT:0` on default/selftest; craft/control used the
+far-side cached export after ensure-export contention exits 7/8 — same
+final bytes, named here). Screens: none taken (headless run; no visual
+claim made).
+
+In-game default A–H PASS + EXIT:0: E differential now reads placement
+default `mined 0 of 324` before the link fallback (36, FE 668 as before);
+H (no markers, no `/area`): census **0** at FE 0 with `mined 0 of 324`;
+feed 10000 → census **92** `quarryplus:frame` cells, FE identity from one
+info line `FE + 37×mined == 8620` (1380 frame debit exact whatever the
+census duration); stall exact `mined 232 of 324`, `36/10000 FE`; refeed
+10000 → `mined 324 of 324`, `6596/10000 FE`, container cobblestone **324**,
+inside air, outside column `(66,100,8)` stone. SELFTEST=1 FAIL + EXIT:1 at
+H: `placement frame census is 92, expected 0 (selftest flip; observed
+census 92)` (flip moved G→H; G asserts 44 under both). CONTROL_GAME FAIL +
+EXIT:1 (forwarded). Craft probe PASS + EXIT:0 forwarded (both recipes
+exact; local wrapper returned 2 on a `remote-slot.sh:540` syntax error
+after slot release — leg itself PASS on the far-side cached export).
+
+Coverage: placement default bounds — tested (unit rotations + H totals);
+static-area frame — tested (H census 92 + FE identity); bounded floor —
+tested as deviation (T = 324 quoted); DigMinY read — present, unused this
+slice (recorded); serpentine order — not ported (deviation above);
+command areas frame-free — unchanged (A–E exact).
+
+### Changelog for 0.2.6
+
+> Upstream placement default area: a quarry with no markers and no area
+> command now derives the 11x11x5 frame / 9x9 interior from its facing,
+> builds the 92-cell frame at 15 FE per cell, and digs the bounded
+> four-layer interior. Command-set areas are unchanged.
+
+## Next slice
+
+DigMinY floor — use the proven level-height read (`dimension_type().min_y`)
+so placement and marker digs continue below the frame to `min_y + 1`
+instead of stopping at the frame bottom, with the serpentine order as the
+companion change. Assertion: at harness height the readout total T grows
+from 324 to 9×9×(layers to the floor) quoted exact from the level read,
+mining stops at the floor layer cells (air above `min_y`, stone below the
+first floor layer untouched), FE debits stay 37/block after the frame;
+`SELFTEST=1` flip of T FAILs EXIT:1. Gate first: how `Area.target` cursor
+state survives the deeper box within the per-tick examined budget, whether
+the End/Nether min_y values (0/0) change the shaft shape, and frame
+construction interaction when the dig extends far below the frame.

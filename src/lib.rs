@@ -25,7 +25,7 @@ use runtime::{
     Area, DEFAULT_DEPTH, DEFAULT_RADIUS, Examined, Facing, INSPECT_RANGE, LEVEL_ADMINS,
     MARKER_RANGE, MAX_ENERGY, MINE_TICKS, Mining, Rights, Stack as DropStack, Tick, adoptable_link,
     break_cost, drop_plan, frame_cells, frame_charge, frame_place_list, marker_bounds, may_inspect,
-    may_mine, spawn_protection_from,
+    may_mine, placement_bounds, spawn_protection_from,
 };
 
 /// The block and its item.
@@ -414,13 +414,21 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
             } else {
                 None
             };
-            let area =
-                adopted.unwrap_or_else(|| Area::default_at(pos, DEFAULT_RADIUS, DEFAULT_DEPTH));
+            let (area, frame_owed) = match adopted {
+                Some(area) => (area, true),
+                None => match facing_of(&*host, level, pos)
+                    .and_then(|facing| placement_bounds(pos, facing))
+                {
+                    // Upstream's placement-derived static area (11x11x5
+                    // frame, 9x9 interior) owes a frame like an adopted one;
+                    // command-set areas clear it below and stay frame-free.
+                    Some((dig, _frame)) => (dig, true),
+                    None => (Area::default_at(pos, DEFAULT_RADIUS, DEFAULT_DEPTH), false),
+                },
+            };
             write_area(&mut event.entity.nbt, &area);
             put(&mut event.entity.nbt, "adopted", 1);
-            if adopted.is_some() {
-                // Only marker-adopted areas owe a frame (see the frame step
-                // below); command-set areas write framed=1 instead.
+            if frame_owed {
                 put(&mut event.entity.nbt, "frame_pending", 1);
             }
             changed = true;

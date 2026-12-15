@@ -25,10 +25,11 @@
 #     inside one is mined and the outside one stays (out-of-area control);
 #  E  (30,100,-1), markers at (30,100,-2) (34,100,-2) (30,100,2) (34,100,2):
 #     the master touches only the quarry's north cell, which upstream
-#     adoption never reads, so first-tick adoption stays out (default area,
-#     mined 0 of 72, markers present) and the `/quarryplus link` fallback
-#     adopts the 3x3x4 interior (36 stone) instead; outside column x=35
-#     stays, markers stay (the fallback route does not consume them);
+#     adoption never reads, so first-tick adoption stays out (placement
+#     default area, mined 0 of 324, markers present) and the
+#     `/quarryplus link` fallback adopts the 3x3x4 interior (36 stone)
+#     instead; outside column x=35 stays, markers stay (the fallback route
+#     does not consume them);
 #  F  (37,100,-2), its own marker set at (38,100,-2) (42,100,-2) (38,100,2)
 #     (42,100,2) placed before the quarry, NO link command -> first-tick
 #     authentic adoption: mined 36 of 36, former marker cells air, container
@@ -36,9 +37,12 @@
 #  G  (45,100,-2), its own marker set at (46,100,-2) (50,100,-2) (46,100,2)
 #     (50,100,2), authentic adoption again: at 0 FE no frame cells exist;
 #     feeding 2,000 FE builds exactly the 44 perimeter cells for 660 FE
-#     (info reads 1340/10000, mined 0) before digging the 36 interior.
+#     (info reads 1340/10000, mined 0) before digging the 36 interior;
+#  H  (60,100,0), NO markers and NO area command: the placement-derived
+#     default area (11x11x5 frame, 9x9x4 interior = 324) frames itself
+#     (92 cells, 1380 FE) and digs the interior; outside column x=66 stays.
 #
-# SELFTEST=1 flips G's frame-census assertion (it must FAIL, naming the
+# SELFTEST=1 flips H's frame-census assertion (it must FAIL, naming the
 # observed census), proving the scenario can fail.
 set -euo pipefail
 export LC_ALL=C
@@ -227,7 +231,7 @@ for m in "30 100 -2" "34 100 -2" "30 100 2" "34 100 2"; do
     [ "$m_name" = "quarryplus:marker" ] || fail "marker at $m is '$m_name', expected quarryplus:marker (tick adoption must not consume it)"
     echo "  marker $m -> $m_name"
 done
-expect_info 30 100 -1 "mined 0 of 72"
+expect_info 30 100 -1 "mined 0 of 324"
 say "quarryplus link 30 100 -2"
 ctl wait 4
 link_line=$(ctl messages 10 | jq -r '.chat[]' | grep -m1 'linked to' || true)
@@ -324,12 +328,7 @@ g_census=$(frame_census)
 echo "  frame census after FE: $g_census"
 expect_info 45 100 -2 "0/10000 FE"
 expect_info 45 100 -2 "mined 0 of 36"
-if [ "$SELFTEST" = 1 ]; then
-    echo "(selftest: asserting G's frame census is empty)"
-    [ "$g_census" = 0 ] || fail "frame census is $g_census, expected 0 (selftest flip; observed census $g_census)"
-else
-    [ "$g_census" = 44 ] || fail "frame census is $g_census, expected 44 (660 FE at 15 per cell)"
-fi
+[ "$g_census" = 44 ] || fail "frame census is $g_census, expected 44 (660 FE at 15 per cell)"
 say "quarryplus energy 2000 45 100 -2"
 ctl wait 4
 ctl wait 220
@@ -345,4 +344,74 @@ g_out=$(block_name 51 100 0)
 [ "$g_out" = "minecraft:stone" ] || fail "G's outside column changed (got '$g_out')"
 echo "  frame census $g_census cells for 660 FE; inside 48,103,0 -> $g_in; outside 51,100,0 -> $g_out; inventory cobblestone $g_cobble + marker $g_marker"
 
-echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, a block outside the area stayed, linked markers bounded a fallback dig area, authentic first-tick adoption consumed the markers, refunded 4, mined exactly 36, and frame construction built 44 cells for 660 FE before digging"
+echo "== H: upstream placement default area, no area command =="
+overworld "fill 54 97 -4 72 110 14 minecraft:air"
+overworld "fill 56 100 2 64 103 10 minecraft:stone"
+overworld "fill 66 100 8 66 103 8 minecraft:stone"
+overworld "setblock 60 100 0 quarryplus:quarry"
+ctl wait 8
+h_census() {
+    local n=0 x y z
+    for x in $(seq 55 65); do
+        for z in 1 11; do
+            for y in 100 104; do
+                [ "$(block_name $x $y $z)" = "quarryplus:frame" ] && n=$((n + 1))
+            done
+        done
+    done
+    for z in $(seq 2 10); do
+        for y in 100 104; do
+            for x in 55 65; do
+                [ "$(block_name $x $y $z)" = "quarryplus:frame" ] && n=$((n + 1))
+            done
+        done
+    done
+    for y in 101 102 103; do
+        for x in 55 65; do
+            for z in 1 11; do
+                [ "$(block_name $x $y $z)" = "quarryplus:frame" ] && n=$((n + 1))
+            done
+        done
+    done
+    echo "$n"
+}
+h_census=$(h_census)
+echo "  frame census before FE: $h_census"
+[ "$h_census" = 0 ] || fail "placement frame census before FE is $h_census, expected 0 (no FE builds none)"
+expect_info 60 100 0 "0/10000 FE"
+expect_info 60 100 0 "mined 0 of 324"
+say "quarryplus energy 10000 60 100 0"
+ctl wait 4
+h_census=$(h_census)
+echo "  frame census after FE: $h_census"
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting H's frame census is empty)"
+    [ "$h_census" = 0 ] || fail "placement frame census is $h_census, expected 0 (selftest flip; observed census $h_census)"
+else
+    [ "$h_census" = 92 ] || fail "placement frame census is $h_census, expected 92 (1380 FE at 15 per cell)"
+fi
+# FE identity from one info line: balance + 37*mined == 8620 proves the
+# 1380 FE frame debit whatever the census duration cost in dig ticks.
+h_line=$(info 60 100 0)
+echo "  info(60,100,0): $h_line"
+h_mined=$(echo "$h_line" | sed -E 's/.*mined ([0-9]+) of.*/\1/')
+h_fe=$(echo "$h_line" | sed -E 's/.*: ([0-9]+)\/10000.*/\1/')
+[ -n "$h_mined" ] && [ -n "$h_fe" ] || fail "could not parse H info line: $h_line"
+[ $((h_fe + 37 * h_mined)) = 8620 ] || fail "H FE identity broken: FE $h_fe + 37*$h_mined != 8620 (10000 - 1380 frame)"
+ctl wait 1100
+expect_info 60 100 0 "mined 232 of 324"
+expect_info 60 100 0 "36/10000 FE"
+say "quarryplus energy 10000 60 100 0"
+ctl wait 4
+ctl wait 600
+expect_info 60 100 0 "mined 324 of 324"
+expect_info 60 100 0 "6596/10000 FE"
+h_count=$(container_count 60 100 0 minecraft:cobblestone)
+[ "$h_count" = 324 ] || fail "H's inventory holds $h_count cobblestone, expected 324"
+h_in=$(block_name 60 103 6)
+h_out=$(block_name 66 100 8)
+[ "$h_in" = "minecraft:air" ] || fail "H's interior is not air (got '$h_in')"
+[ "$h_out" = "minecraft:stone" ] || fail "H's outside column changed (got '$h_out')"
+echo "  inside 60,103,6 -> $h_in; outside 66,100,8 -> $h_out; inventory $h_count"
+
+echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, a block outside the area stayed, linked markers bounded a fallback dig area, authentic first-tick adoption consumed the markers, refunded 4, mined exactly 36, frame construction built 44 cells for 660 FE before digging, and the placement default area framed 92 cells for 1380 FE and mined its 324-block interior exactly"
