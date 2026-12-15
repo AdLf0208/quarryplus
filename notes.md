@@ -80,8 +80,8 @@ the carried block/item/recipe/loot/lang/models/textures/pickaxe tag.
    The normal marker block/item/recipe, `/quarryplus link` bounds adoption
    and first-tick authentic adoption with consumption+refund exist (see the
    frames/markers and authentic-linkage sections), but there is no marker
-   block entity or connected status, no flexible/chunk markers, and the
-   quarry does not build frame blocks (`MAKE_FRAME`). The default area
+   block entity or connected status, no flexible/chunk markers, and frame
+   construction covers marker-adopted areas only (0.2.5). The default area
    remains a centred 3 × 3 × 8 box, settable per block; upstream's 9 × 9
    default interior dug to `minBuildHeight + 1` is still not implemented.
 2. **No mining animation.** Upstream moves an animated head at 1 FE/block and
@@ -929,3 +929,100 @@ fluids is pump-scope and stays out), the frame iterator's exact cell set
 (`Area.java:147-245`, corners/edges per Y layer), and whether frame cells
 inside the dig interior's shell may be destroyed by setblock routes the SDK
 publishes for tick-time block writes.
+
+## Frame construction (2026-12-15, version 0.2.5)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+Gate first (`gate-frameconstruction.txt`, before any edit; upstream re-cloned
+at v21.1.165, deleted after findings). Upstream: cost 15 FE/block
+(`PowerMap.java:121-124` Default.QUARRY makeFrame=15.0); timing WAITING →
+BREAK_INSIDE_FRAME → MAKE_FRAME → MOVE_HEAD, frame complete before digging
+(`QuarryEntity.java` makeFrame: existing frame cells advance free, non-air
+non-quarry cells are broken first at break cost, 15 FE debited per placed
+cell, quarry cell debited but never replaced); cell set
+`Area.quarryFramePosIterator` (`Area.java:147-245`: bottom/top layers full
+perimeters, middle layers corners only); frame block (`FrameBlock.java`:
+strength 0.5, no loot, NORTH/EAST/SOUTH/WEST/UP/DOWN pipe states + DAMMING,
+0.125–0.875 box, chain-break on remove). Landed composition at the gate:
+tick adoption writes dig area + `adopted=1`; FE debit route is
+`Mining.energy`; no frame state existed. Pin surfaces: frame declaration
+(content pattern), tick-time write `LevelRef::set_block` +
+`host.block_state_id` (actuallyadditions breakerplacer precedent in tick),
+FE route — all present, no `blocked(symbol)`.
+
+Landed subset and deviations: `quarryplus:frame` content block (pipe/damming
+states carried at default false, upstream multipart blockstate/models/
+texture carried under LGPL, no loot table, no recipe — matches upstream).
+Construction is owed **only for marker-adopted areas** (`frame_pending=1`
+set by tick adoption; `/area` and `/link` write `frame_pending=0,
+framed=1`), so A–E numbers are intact and F now pays frame+dig
+(2000 − 660 − 1332 = 8 FE left, asserted). All-or-nothing behind the FE
+gate: insufficient FE builds **none** and digs nothing; sufficient FE
+places every pending cell in one tick (skipping the quarry cell and
+already-frame cells, overwriting other blocks — upstream breaks non-air
+cells first at break cost: recorded deviation), debits exactly
+`15 × placed` (pure `frame_charge`/`frame_place_list`), and digging starts
+the next tick (upstream places one cell per tick: recorded pacing
+deviation, total FE and frame-before-dig order preserved). Pipe-connection
+updates, damming behaviour and chain-break-on-remove are not ported.
+
+Evidence (0.2.5, 47,575 B, sha256
+`709974c2d1c1af9e80e3b3bd298181013305711878f2664d0b34a2132b89746d`, 46 entries):
+TDD red forwarded `EXIT:101` → **35 passed** (32 baseline + 3 frame:
+cell-set census/order, place-list skips, all-or-nothing charge incl. FE 0);
+fmt/clippy clean; build ×2 byte-identical; check/fits full pin;
+verify-sdk-package 1/1 — forwarded. Launcher released 0.2.110 primary:
+forwarded attempts logged fresh-failed far-side (`EXIT:7`,
+`EXPORT_BUILD_EXIT:7` — before the far-side Nightly/SDK-channel fixes
+landed mid-slice), local released build succeeded with no override. An
+orchestrator placement correction then re-issued the remaining legs
+forwarded: craft probe and control passed **forwarded** far-side
+(`EXPORT_BUILD_EXIT:0`, `NIGHTLY_REMOTE_OK`, `SDK_CHANNEL_OK` in logs);
+default/selftest had already run locally on the same final bytes under the
+then-logged forwarded failures. Two named identical-bytes reruns: F's FE
+expectation 668→8 (frame debit is the new behaviour, asserted not weakened);
+G's census feed became exactly 660 FE so digging stalls at mined 0 during
+the census (a 2000 FE feed raced past 32 mined blocks — root cause named,
+fix deterministic).
+
+In-game default A–G PASS + EXIT:0: F exact as 0.2.4 except final FE
+`8/10000` (660 frame + 1332 dig); G: census **0** frame cells at FE 0 with
+`mined 0 of 36`; feed exactly 660 → census **44** cells
+(`quarryplus:frame` per cell over the frame box), info `0/10000 FE,
+mined 0 of 36` (660 = 44×15 debited, nothing dug); feed 2000 → `mined 36
+of 36`, `668/10000 FE`, cobblestone 36 + marker 4, inside air, outside
+stone. SELFTEST=1 FAIL + EXIT:1 at G: `frame census is 44, expected 0
+(selftest flip; observed census 44)`. CONTROL_GAME FAIL + EXIT:1
+(forwarded far-side run). Craft probe PASS + EXIT:0 forwarded (both
+recipes craft exact, same bytes).
+
+Coverage: frame block declaration/item — tested (placed/read/census);
+frame cell set + 15 FE/cell — tested (unit + G census/FE delta);
+no-FE builds none — tested (G pre-feed census 0); frame-before-dig —
+tested (G mined-0 census); pipe connections/damming/chain-break —
+not ported (states carried); frame for command-set areas — not ported
+(scope above); flexible/chunk markers — still not ported.
+
+### Changelog for 0.2.5
+
+> Frame construction: a marker-adopted quarry now builds the quarryplus:frame
+> perimeter (44 cells for the harness frame) at 15 FE per cell before
+> digging, building nothing without the FE. Command-set areas build no
+> frame in this slice.
+
+## Next slice
+
+Upstream default placement area — replace slice 1's centred 3 × 3 × 8
+default shaft with the placement-derived frame area (11 × 11 × 5 box, 9 × 9
+interior dug down from the layer below the quarry to a bounded floor),
+behind the existing facing read (now proven). Assertion: place a quarry by
+`/setblock` at a known cell with a stone volume in the 9 × 9 × depth
+interior and one stone column outside it, feed FE, and read `mined N of T`
+with T = the interior total, inside cells air, outside column stone,
+container = mined — with F/G marker legs unchanged as the differential for
+marker-derived bounds. Gate first: `DigMinY` depth policy for the port
+(bounded depth now, `minBuildHeight + 1` when a level-height read exists),
+frame construction for static default areas (frame_pending for non-marker
+areas — the interaction this slice deferred), and the serpentine dig order
+vs the port's top-down order for the large interior.

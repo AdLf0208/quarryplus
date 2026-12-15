@@ -32,10 +32,14 @@
 #  F  (37,100,-2), its own marker set at (38,100,-2) (42,100,-2) (38,100,2)
 #     (42,100,2) placed before the quarry, NO link command -> first-tick
 #     authentic adoption: mined 36 of 36, former marker cells air, container
-#     cobblestone 36 + marker 4 refund, outside column x=43 stays.
+#     cobblestone 36 + marker 4 refund, outside column x=43 stays;
+#  G  (45,100,-2), its own marker set at (46,100,-2) (50,100,-2) (46,100,2)
+#     (50,100,2), authentic adoption again: at 0 FE no frame cells exist;
+#     feeding 2,000 FE builds exactly the 44 perimeter cells for 660 FE
+#     (info reads 1340/10000, mined 0) before digging the 36 interior.
 #
-# SELFTEST=1 flips F's marker-refund assertion (it must FAIL, naming the
-# observed count), proving the scenario can fail.
+# SELFTEST=1 flips G's frame-census assertion (it must FAIL, naming the
+# observed census), proving the scenario can fail.
 set -euo pipefail
 export LC_ALL=C
 
@@ -274,20 +278,71 @@ say "quarryplus energy 2000 37 100 -2"
 ctl wait 4
 ctl wait 220
 expect_info 37 100 -2 "mined 36 of 36"
-expect_info 37 100 -2 "668/10000 FE"
+# 2000 - 660 frame (44 cells x 15, Phase G's census) - 1332 dig = 8.
+expect_info 37 100 -2 "8/10000 FE"
 f_cobble=$(container_count 37 100 -2 minecraft:cobblestone)
 [ "$f_cobble" = 36 ] || fail "F's inventory holds $f_cobble cobblestone, expected 36"
 f_marker=$(container_count 37 100 -2 quarryplus:marker)
-if [ "$SELFTEST" = 1 ]; then
-    echo "(selftest: asserting F's marker refund is empty)"
-    [ "$f_marker" = 0 ] || fail "F's inventory holds $f_marker markers, expected 0 (selftest flip; observed container marker count $f_marker)"
-else
-    [ "$f_marker" = 4 ] || fail "F's inventory holds $f_marker markers, expected the 4-marker refund"
-fi
+[ "$f_marker" = 4 ] || fail "F's inventory holds $f_marker markers, expected the 4-marker refund"
 f_in=$(block_name 40 103 0)
 f_out=$(block_name 43 103 0)
 [ "$f_in" = "minecraft:air" ] || fail "F's interior top is not air (got '$f_in')"
 [ "$f_out" = "minecraft:stone" ] || fail "F's outside column changed (got '$f_out')"
 echo "  inside 40,103,0 -> $f_in; outside 43,103,0 -> $f_out; inventory cobblestone $f_cobble + marker $f_marker"
 
-echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, a block outside the area stayed, linked markers bounded a fallback dig area, and authentic first-tick adoption consumed the markers, refunded 4, and mined exactly 36"
+echo "== G: frame construction on authentic adoption =="
+overworld "fill 44 97 -3 52 104 3 minecraft:air"
+for m in "46 100 -2" "50 100 -2" "46 100 2" "50 100 2"; do
+    overworld "setblock $m quarryplus:marker"
+done
+overworld "fill 47 100 -1 49 103 1 minecraft:stone"
+overworld "fill 51 100 0 51 103 0 minecraft:stone"
+overworld "setblock 45 100 -2 quarryplus:quarry"
+ctl wait 8
+frame_census() {
+    local n=0 x y z
+    for y in $(seq 100 104); do
+        for x in $(seq 46 50); do
+            for z in $(seq -2 2); do
+                [ "$(block_name $x $y $z)" = "quarryplus:frame" ] && n=$((n + 1))
+            done
+        done
+    done
+    echo "$n"
+}
+g_census=$(frame_census)
+echo "  frame census before FE: $g_census"
+[ "$g_census" = 0 ] || fail "frame census before FE is $g_census, expected 0 (no FE builds none)"
+expect_info 45 100 -2 "0/10000 FE"
+expect_info 45 100 -2 "mined 0 of 36"
+# Feed exactly the frame cost: the build tick debits 660 and returns before
+# digging, leaving 0 FE, so digging stalls at mined 0 however long the
+# census takes (a 2000 FE feed raced the census past 32 mined blocks).
+say "quarryplus energy 660 45 100 -2"
+ctl wait 4
+g_census=$(frame_census)
+echo "  frame census after FE: $g_census"
+expect_info 45 100 -2 "0/10000 FE"
+expect_info 45 100 -2 "mined 0 of 36"
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting G's frame census is empty)"
+    [ "$g_census" = 0 ] || fail "frame census is $g_census, expected 0 (selftest flip; observed census $g_census)"
+else
+    [ "$g_census" = 44 ] || fail "frame census is $g_census, expected 44 (660 FE at 15 per cell)"
+fi
+say "quarryplus energy 2000 45 100 -2"
+ctl wait 4
+ctl wait 220
+expect_info 45 100 -2 "mined 36 of 36"
+expect_info 45 100 -2 "668/10000 FE"
+g_cobble=$(container_count 45 100 -2 minecraft:cobblestone)
+g_marker=$(container_count 45 100 -2 quarryplus:marker)
+[ "$g_cobble" = 36 ] || fail "G's inventory holds $g_cobble cobblestone, expected 36"
+[ "$g_marker" = 4 ] || fail "G's inventory holds $g_marker markers, expected the 4-marker refund"
+g_in=$(block_name 48 103 0)
+g_out=$(block_name 51 100 0)
+[ "$g_in" = "minecraft:air" ] || fail "G's interior top is not air (got '$g_in')"
+[ "$g_out" = "minecraft:stone" ] || fail "G's outside column changed (got '$g_out')"
+echo "  frame census $g_census cells for 660 FE; inside 48,103,0 -> $g_in; outside 51,100,0 -> $g_out; inventory cobblestone $g_cobble + marker $g_marker"
+
+echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, a block outside the area stayed, linked markers bounded a fallback dig area, authentic first-tick adoption consumed the markers, refunded 4, mined exactly 36, and frame construction built 44 cells for 660 FE before digging"

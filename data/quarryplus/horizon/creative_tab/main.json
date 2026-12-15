@@ -1,5 +1,5 @@
 {
   "title": "QuarryPlus",
   "icon": "quarryplus:quarry",
-  "items": ["quarryplus:quarry", "quarryplus:marker"]
+  "items": ["quarryplus:quarry", "quarryplus:marker", "quarryplus:frame"]
 }

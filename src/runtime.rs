@@ -249,6 +249,59 @@ pub fn marker_bounds(corners: &[Pos]) -> Option<Area> {
     .ok()
 }
 
+/// Upstream `PowerMap.Default.QUARRY.makeFrame`: FE per frame block placed.
+pub const FRAME_COST_PER_BLOCK: i32 = 15;
+
+/// The frame perimeter cells for a dig area: the frame bounds are the dig
+/// box expanded by one on X and Z and by one at the top (the dig top is the
+/// frame top minus one, from [`marker_bounds`]' assumeY). The bottom and
+/// top layers are full rectangle perimeters; layers between them carry
+/// only the four corners — upstream `Area.quarryFramePosIterator`'s set.
+pub fn frame_cells(dig: &Area) -> Vec<Pos> {
+    let min = [dig.min[0] - 1, dig.min[1], dig.min[2] - 1];
+    let max = [dig.max[0] + 1, dig.max[1] + 1, dig.max[2] + 1];
+    let mut cells = Vec::new();
+    for y in min[1]..=max[1] {
+        if y == min[1] || y == max[1] {
+            for x in min[0]..=max[0] {
+                cells.push([x, y, min[2]]);
+            }
+            for z in (min[2] + 1)..=max[2] {
+                cells.push([max[0], y, z]);
+            }
+            for x in (min[0]..max[0]).rev() {
+                cells.push([x, y, max[2]]);
+            }
+            for z in ((min[2] + 1)..max[2]).rev() {
+                cells.push([min[0], y, z]);
+            }
+        } else {
+            cells.push([min[0], y, min[2]]);
+            cells.push([max[0], y, min[2]]);
+            cells.push([max[0], y, max[2]]);
+            cells.push([min[0], y, max[2]]);
+        }
+    }
+    cells
+}
+
+/// The frame cells still to place: everything except the quarry's own cell
+/// and cells already holding frame.
+pub fn frame_place_list(cells: &[Pos], quarry: Pos, existing: &[Pos]) -> Vec<Pos> {
+    cells
+        .iter()
+        .copied()
+        .filter(|cell| *cell != quarry && !existing.contains(cell))
+        .collect()
+}
+
+/// The FE a frame build charges: `15` per pending cell, all-or-nothing —
+/// `None` (build nothing this tick) when the buffer cannot pay in full.
+pub fn frame_charge(energy: i32, pending: &[Pos]) -> Option<i32> {
+    let cost = FRAME_COST_PER_BLOCK.checked_mul(pending.len() as i32)?;
+    (energy >= cost).then_some(cost)
+}
+
 /// A block facing, as the serialized block state names it. Only the four
 /// horizontal facings can adopt a marker link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,6 +624,50 @@ mod tests {
         assert_eq!(drop_plan(&slots, &refund, 64), vec![(0, 4)]);
         let full = vec![Some(Stack::new("quarryplus:marker", 64, 0))];
         assert_eq!(drop_plan(&full, &refund, 64), Vec::new());
+    }
+
+    #[test]
+    fn frame_cells_are_the_perimeter_layers_and_corner_columns() {
+        let dig = Area::new([47, 100, -1], [49, 103, 1]).expect("a valid dig area");
+        let cells = frame_cells(&dig);
+        // Frame [46,100,-2]..[50,104,2]: two full perimeters of 16 plus
+        // three corner-only layers of 4.
+        assert_eq!(cells.len(), 44);
+        let unique: std::collections::HashSet<Pos> = cells.iter().copied().collect();
+        assert_eq!(unique.len(), 44, "no cell twice");
+        assert!(unique.contains(&[46, 100, -2]), "bottom corner");
+        assert!(unique.contains(&[50, 104, 2]), "top corner");
+        assert!(unique.contains(&[48, 100, -2]), "bottom edge midpoint");
+        assert!(unique.contains(&[46, 102, -2]), "middle corner column");
+        assert!(
+            !unique.contains(&[48, 102, 0]),
+            "the dig interior is not frame"
+        );
+        assert!(!unique.contains(&[45, 100, -2]), "outside the frame");
+        assert_eq!(cells[0], [46, 100, -2]);
+        assert_eq!(*cells.last().expect("cells"), [46, 104, -1]);
+    }
+
+    #[test]
+    fn frame_place_list_skips_the_quarry_and_existing_frame() {
+        let dig = Area::new([47, 100, -1], [49, 103, 1]).expect("a valid dig area");
+        let cells = frame_cells(&dig);
+        let quarry = [46, 100, -2];
+        let existing = [[48, 100, -2]];
+        let pending = frame_place_list(&cells, quarry, &existing);
+        assert_eq!(pending.len(), 42);
+        assert!(!pending.contains(&quarry));
+        assert!(!pending.contains(&[48, 100, -2]));
+    }
+
+    #[test]
+    fn frame_charges_all_or_nothing_at_fifteen_fe_per_cell() {
+        assert_eq!(FRAME_COST_PER_BLOCK, 15);
+        let pending: Vec<Pos> = (0..44).map(|i| [i, 100, 0]).collect();
+        assert_eq!(frame_charge(0, &pending), None, "no FE builds none");
+        assert_eq!(frame_charge(659, &pending), None);
+        assert_eq!(frame_charge(660, &pending), Some(660));
+        assert_eq!(frame_charge(0, &[]), Some(0));
     }
 
     #[test]

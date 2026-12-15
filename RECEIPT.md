@@ -1,11 +1,11 @@
-# Package receipt — quarryplus 0.2.4
+# Package receipt — quarryplus 0.2.5
 
 | field | value |
 |---|---|
-| version | `0.2.4` |
+| version | `0.2.5` |
 | file | `quarryplus.hmod` |
-| bytes | 43,112 |
-| sha256 | `3bfa5fb15a26c1e20eca7f748fdeecc03dccbcda7ad830bb25f840c29f7619ba` |
+| bytes | 47,575 |
+| sha256 | `709974c2d1c1af9e80e3b3bd298181013305711878f2664d0b34a2132b89746d` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` |

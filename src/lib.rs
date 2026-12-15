@@ -15,16 +15,17 @@ mod runtime;
 
 use mod_api::{
     self, BlockEntityPart, BlockEntityRef, BlockEntityTickEvent, BlockEntityTickReply,
-    BlockEntityTicksEvent, BlockPart, Command, CommandArgumentValue, CommandSource, Compound, Dist,
-    Flow, Hooks, HostBlockStates, Identifier, ItemKey, ItemStack, LevelRef, ModContainer,
-    ModEnergyBuffer, RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent,
-    ServerHost, Tag, Text,
+    BlockEntityTicksEvent, BlockPart, BlockUpdateFlags, Command, CommandArgumentValue,
+    CommandSource, Compound, Dist, Flow, Hooks, HostBlockStates, Identifier, ItemKey, ItemStack,
+    LevelRef, ModContainer, ModEnergyBuffer, RegisterCommandsEvent, Registrar, RegistrationContext,
+    RunModCommandEvent, ServerHost, Tag, Text,
 };
 
 use runtime::{
     Area, DEFAULT_DEPTH, DEFAULT_RADIUS, Examined, Facing, INSPECT_RANGE, LEVEL_ADMINS,
     MARKER_RANGE, MAX_ENERGY, MINE_TICKS, Mining, Rights, Stack as DropStack, Tick, adoptable_link,
-    break_cost, drop_plan, marker_bounds, may_inspect, may_mine, spawn_protection_from,
+    break_cost, drop_plan, frame_cells, frame_charge, frame_place_list, marker_bounds, may_inspect,
+    may_mine, spawn_protection_from,
 };
 
 /// The block and its item.
@@ -33,6 +34,8 @@ const QUARRY: &str = "quarryplus:quarry";
 const QUARRY_TYPE: &str = "quarry";
 /// The normal marker block: linked markers bound a quarry's dig area.
 const MARKER: &str = "quarryplus:marker";
+/// The frame block the quarry builds around a marker-adopted dig area.
+const FRAME: &str = "quarryplus:frame";
 /// The pickaxe drops are rolled with (upstream uses a netherite pickaxe).
 const TOOL: &str = "minecraft:netherite_pickaxe";
 /// The internal inventory, shown as a vanilla 3 x 3 grid.
@@ -406,20 +409,74 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
             // tick. The one-shot `adopted` flag is written either way, so
             // markers placed later never adopt — upstream adopts only at
             // placement; `/quarryplus link` remains the fallback route.
-            let area = if int(&event.entity.nbt, "adopted").unwrap_or(0) == 0 {
+            let adopted = if int(&event.entity.nbt, "adopted").unwrap_or(0) == 0 {
                 try_adopt_markers(host, level, pos, &mut event.entity.items)
-                    .unwrap_or_else(|| Area::default_at(pos, DEFAULT_RADIUS, DEFAULT_DEPTH))
             } else {
-                Area::default_at(pos, DEFAULT_RADIUS, DEFAULT_DEPTH)
+                None
             };
+            let area =
+                adopted.unwrap_or_else(|| Area::default_at(pos, DEFAULT_RADIUS, DEFAULT_DEPTH));
             write_area(&mut event.entity.nbt, &area);
             put(&mut event.entity.nbt, "adopted", 1);
+            if adopted.is_some() {
+                // Only marker-adopted areas owe a frame (see the frame step
+                // below); command-set areas write framed=1 instead.
+                put(&mut event.entity.nbt, "frame_pending", 1);
+            }
             changed = true;
             area
         }
     };
     let before = read_mining(&event.entity.nbt);
     let mut machine = before;
+    // Frame construction (upstream MAKE_FRAME, before any digging): owed
+    // only for marker-adopted areas. All-or-nothing behind the FE gate -
+    // upstream places one cell per tick at 15 FE, breaking non-air cells
+    // first; this port places every pending cell in one tick and starts
+    // digging the next (recorded deviation; total FE identical).
+    if int(&event.entity.nbt, "frame_pending").unwrap_or(0) != 0
+        && int(&event.entity.nbt, "framed").unwrap_or(0) == 0
+    {
+        let cells = frame_cells(&area);
+        let existing: Vec<runtime::Pos> = cells
+            .iter()
+            .copied()
+            .filter(|cell| block_id(&*host, level, *cell).as_deref() == Some(FRAME))
+            .collect();
+        let pending = frame_place_list(&cells, pos, &existing);
+        if let Some(cost) = frame_charge(machine.energy, &pending) {
+            let _ = cost;
+            let mut placed = 0u32;
+            if let Some(state) = host.block_state_id(FRAME) {
+                for cell in &pending {
+                    if level
+                        .set_block(&mut *host, *cell, state, BlockUpdateFlags::CLIENTS)
+                        .is_ok_and(|ok| ok)
+                    {
+                        placed += 1;
+                    }
+                }
+            }
+            machine.energy -= runtime::FRAME_COST_PER_BLOCK * placed as i32;
+            if placed as usize == pending.len() {
+                put(&mut event.entity.nbt, "framed", 1);
+                put(&mut event.entity.nbt, "frame_pending", 0);
+            }
+            if machine != before {
+                write_mining(&mut event.entity.nbt, &machine);
+                changed = true;
+            }
+            if !changed {
+                *event.reply = BlockEntityTickReply::Unchanged;
+            }
+            return;
+        }
+        // Cannot pay yet: build nothing and dig nothing this tick.
+        if !changed {
+            *event.reply = BlockEntityTickReply::Unchanged;
+        }
+        return;
+    }
     if area.is_empty() || machine.cursor > area.len() {
         machine.cursor = area.len();
         machine.finished = true;
@@ -679,6 +736,9 @@ impl Hooks for Mod {
                 let mining = read_mining(&data);
                 write_area(&mut data, &area);
                 put(&mut data, "adopted", 1);
+                // Command-set areas owe no frame construction this slice.
+                put(&mut data, "frame_pending", 0);
+                put(&mut data, "framed", 1);
                 write_mining(
                     &mut data,
                     &Mining {
@@ -740,6 +800,9 @@ impl Hooks for Mod {
                 let mining = read_mining(&data);
                 write_area(&mut data, &area);
                 put(&mut data, "adopted", 1);
+                // Command-set areas owe no frame construction this slice.
+                put(&mut data, "frame_pending", 0);
+                put(&mut data, "framed", 1);
                 write_mining(
                     &mut data,
                     &Mining {
