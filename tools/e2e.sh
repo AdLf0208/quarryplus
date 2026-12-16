@@ -38,12 +38,23 @@
 #     (50,100,2), authentic adoption again: at 0 FE no frame cells exist;
 #     feeding 2,000 FE builds exactly the 44 perimeter cells for 660 FE
 #     (info reads 1340/10000, mined 0) before digging the 36 interior;
-#  H  (60,100,0), NO markers and NO area command: the placement-derived
-#     default area (11x11x5 frame, 9x9x4 interior = 324) frames itself
-#     (92 cells, 1380 FE) and digs the interior; outside column x=66 stays.
+#  H  (60,-60,0), NO markers and NO area command: the placement-derived
+#     default area (11x11x5 frame) digs its 9x9 interior from y-61 down to
+#     the DigMinY floor min_y+1=-63 (T=243, frame 92 cells / 1380 FE);
+#     below-floor stone at y=-64 and outside column x=66 stay;
+#  J  (80,100,0), sealed 1x1 dig with water in the cell and at its east
+#     frame edge: the pump drains the 2-cell chain, dams the fluid edge with
+#     a frame block and stores 2000 mB in its tank for 375 FE (625 left);
+#  I  (70,100,0), one-block dig cell reset per sub-step: plain debit 37,
+#     efficiency 5 debit 187 with capacity 60000, unbreaking 3 debit 9,
+#     fortune 3 debit 150, silk touch debit 150 dropping the stone itself.
+#  K  (40,-60,20) and (44,-54,20), one-block digs at the world bottom window:
+#     without the bedrock module the bedrock stays and the FE is kept; with
+#     it the cell costs 200 x 25 x (0 + 1) = 5000 FE and becomes air; outside
+#     the bottom five layers the module does nothing.
 #
-# SELFTEST=1 flips H's frame-census assertion (it must FAIL, naming the
-# observed census), proving the scenario can fail.
+# SELFTEST=1 flips K's bedrock debit (it must FAIL, naming the observed
+# FE), proving the scenario can fail.
 set -euo pipefail
 export LC_ALL=C
 
@@ -231,7 +242,7 @@ for m in "30 100 -2" "34 100 -2" "30 100 2" "34 100 2"; do
     [ "$m_name" = "quarryplus:marker" ] || fail "marker at $m is '$m_name', expected quarryplus:marker (tick adoption must not consume it)"
     echo "  marker $m -> $m_name"
 done
-expect_info 30 100 -1 "mined 0 of 324"
+expect_info 30 100 -1 "mined 0 of 13203"
 say "quarryplus link 30 100 -2"
 ctl wait 4
 link_line=$(ctl messages 10 | jq -r '.chat[]' | grep -m1 'linked to' || true)
@@ -344,29 +355,33 @@ g_out=$(block_name 51 100 0)
 [ "$g_out" = "minecraft:stone" ] || fail "G's outside column changed (got '$g_out')"
 echo "  frame census $g_census cells for 660 FE; inside 48,103,0 -> $g_in; outside 51,100,0 -> $g_out; inventory cobblestone $g_cobble + marker $g_marker"
 
-echo "== H: upstream placement default area, no area command =="
-overworld "fill 54 97 -4 72 110 14 minecraft:air"
-overworld "fill 56 100 2 64 103 10 minecraft:stone"
-overworld "fill 66 100 8 66 103 8 minecraft:stone"
-overworld "setblock 60 100 0 quarryplus:quarry"
+echo "== H: placement default digs to the DigMinY floor, no area command =="
+# Placed low (y=-60) so the floor dig is provable complete: dig layers
+# -61..-63 (81 each, T=243 quoted from the level read min_y+1=-63), frame
+# at y-60..-56. Stone below the floor (y=-64) must survive.
+overworld "fill 54 -64 -4 72 -55 14 minecraft:air"
+overworld "fill 56 -63 2 64 -61 10 minecraft:stone"
+overworld "fill 66 -62 8 66 -62 8 minecraft:stone"
+overworld "setblock 60 -64 6 minecraft:stone"
+overworld "setblock 60 -60 0 quarryplus:quarry"
 ctl wait 8
 h_census() {
     local n=0 x y z
     for x in $(seq 55 65); do
         for z in 1 11; do
-            for y in 100 104; do
+            for y in -60 -56; do
                 [ "$(block_name $x $y $z)" = "quarryplus:frame" ] && n=$((n + 1))
             done
         done
     done
     for z in $(seq 2 10); do
-        for y in 100 104; do
+        for y in -60 -56; do
             for x in 55 65; do
                 [ "$(block_name $x $y $z)" = "quarryplus:frame" ] && n=$((n + 1))
             done
         done
     done
-    for y in 101 102 103; do
+    for y in -59 -58 -57; do
         for x in 55 65; do
             for z in 1 11; do
                 [ "$(block_name $x $y $z)" = "quarryplus:frame" ] && n=$((n + 1))
@@ -378,40 +393,200 @@ h_census() {
 h_census=$(h_census)
 echo "  frame census before FE: $h_census"
 [ "$h_census" = 0 ] || fail "placement frame census before FE is $h_census, expected 0 (no FE builds none)"
-expect_info 60 100 0 "0/10000 FE"
-expect_info 60 100 0 "mined 0 of 324"
-say "quarryplus energy 10000 60 100 0"
+expect_info 60 -60 0 "0/10000 FE"
+h_line=$(info 60 -60 0)
+echo "  info(60,-60,0): $h_line"
+h_t=$(echo "$h_line" | sed -E 's/.*of ([0-9]+),.*/\1/')
+[ -n "$h_t" ] || fail "could not parse H total from: $h_line"
+echo "  placement total T=$h_t (level min_y+1=-63; 3 layers x 81)"
+[ "$h_t" = 243 ] || fail "placement total is $h_t, expected 243 (9x9 from y-61 down to floor -63)"
+say "quarryplus energy 10000 60 -60 0"
 ctl wait 4
 h_census=$(h_census)
 echo "  frame census after FE: $h_census"
-if [ "$SELFTEST" = 1 ]; then
-    echo "(selftest: asserting H's frame census is empty)"
-    [ "$h_census" = 0 ] || fail "placement frame census is $h_census, expected 0 (selftest flip; observed census $h_census)"
-else
-    [ "$h_census" = 92 ] || fail "placement frame census is $h_census, expected 92 (1380 FE at 15 per cell)"
-fi
+[ "$h_census" = 92 ] || fail "placement frame census is $h_census, expected 92 (1380 FE at 15 per cell)"
 # FE identity from one info line: balance + 37*mined == 8620 proves the
 # 1380 FE frame debit whatever the census duration cost in dig ticks.
-h_line=$(info 60 100 0)
-echo "  info(60,100,0): $h_line"
+h_line=$(info 60 -60 0)
+echo "  info(60,-60,0): $h_line"
 h_mined=$(echo "$h_line" | sed -E 's/.*mined ([0-9]+) of.*/\1/')
 h_fe=$(echo "$h_line" | sed -E 's/.*: ([0-9]+)\/10000.*/\1/')
 [ -n "$h_mined" ] && [ -n "$h_fe" ] || fail "could not parse H info line: $h_line"
 [ $((h_fe + 37 * h_mined)) = 8620 ] || fail "H FE identity broken: FE $h_fe + 37*$h_mined != 8620 (10000 - 1380 frame)"
 ctl wait 1100
-expect_info 60 100 0 "mined 232 of 324"
-expect_info 60 100 0 "36/10000 FE"
-say "quarryplus energy 10000 60 100 0"
+expect_info 60 -60 0 "mined 232 of 243"
+expect_info 60 -60 0 "36/10000 FE"
+# Serpentine stall state: layers -61/-62 done, layer -63 dug 70 cells in
+# column order x=64..57; column x=57 walks z=10..4 done, z=3..2 stone.
+h_serp_dug=$(block_name 57 -63 4)
+h_serp_next=$(block_name 57 -63 2)
+[ "$h_serp_dug" = "minecraft:air" ] || fail "serpentine cell 57,-63,4 is '$h_serp_dug', expected air (dug)"
+[ "$h_serp_next" = "minecraft:stone" ] || fail "serpentine cell 57,-63,2 is '$h_serp_next', expected stone (not yet dug)"
+echo "  serpentine stall: 57,-63,4 -> $h_serp_dug; 57,-63,2 -> $h_serp_next"
+say "quarryplus energy 10000 60 -60 0"
 ctl wait 4
-ctl wait 600
-expect_info 60 100 0 "mined 324 of 324"
-expect_info 60 100 0 "6596/10000 FE"
-h_count=$(container_count 60 100 0 minecraft:cobblestone)
-[ "$h_count" = 324 ] || fail "H's inventory holds $h_count cobblestone, expected 324"
-h_in=$(block_name 60 103 6)
-h_out=$(block_name 66 100 8)
+ctl wait 300
+expect_info 60 -60 0 "mined 243 of 243"
+expect_info 60 -60 0 "9593/10000 FE"
+h_count=$(container_count 60 -60 0 minecraft:cobblestone)
+[ "$h_count" = 243 ] || fail "H's inventory holds $h_count cobblestone, expected 243"
+h_in=$(block_name 60 -61 6)
+h_floor=$(block_name 60 -64 6)
+h_out=$(block_name 66 -62 8)
 [ "$h_in" = "minecraft:air" ] || fail "H's interior is not air (got '$h_in')"
+[ "$h_floor" = "minecraft:stone" ] || fail "below-floor probe changed (got '$h_floor')"
 [ "$h_out" = "minecraft:stone" ] || fail "H's outside column changed (got '$h_out')"
-echo "  inside 60,103,6 -> $h_in; outside 66,100,8 -> $h_out; inventory $h_count"
+echo "  inside 60,-61,6 -> $h_in; below-floor 60,-64,6 -> $h_floor; outside 66,-62,8 -> $h_out; inventory $h_count"
 
-echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, a block outside the area stayed, linked markers bounded a fallback dig area, authentic first-tick adoption consumed the markers, refunded 4, mined exactly 36, frame construction built 44 cells for 660 FE before digging, and the placement default area framed 92 cells for 1380 FE and mined its 324-block interior exactly"
+echo "== J: the pump module drains a fluid chain, dams the frame edge and fills its tank =="
+# Sealed stone pocket around a 1x1 dig: the only fluid is the dig cell and its
+# east frame edge, so the chain is exactly 2 cells and one edge is dammed.
+overworld "fill 78 98 -2 82 100 2 minecraft:stone"
+overworld "setblock 80 100 0 quarryplus:quarry"
+say "quarryplus pump 1 80 100 0"
+say "quarryplus area 80 100 0 0 1"
+overworld "setblock 80 99 0 minecraft:water"
+overworld "setblock 81 99 0 minecraft:water"
+ctl wait 4
+expect_info 80 100 0 "mined 0 of 1"
+say "quarryplus energy 1000 80 100 0"
+ctl wait 20
+# chain 2 + edge 1 = 3 cells x 125 = 375 FE; 1000 - 375 = 625.
+expect_info 80 100 0 "625/10000 FE"
+expect_info 80 100 0 "mined 0 of 1"
+expect_info 80 100 0 "pump 2 cells"
+expect_info 80 100 0 "tank 2000 mB minecraft:water"
+j_dig=$(block_name 80 99 0)
+j_dam=$(block_name 81 99 0)
+j_out=$(block_name 82 99 0)
+[ "$j_dig" = "minecraft:air" ] || fail "the pumped dig cell is '$j_dig', expected air"
+[ "$j_dam" = "quarryplus:frame" ] || fail "the fluid edge is '$j_dam', expected quarryplus:frame (damming)"
+[ "$j_out" = "minecraft:stone" ] || fail "the stone beside the edge changed (got '$j_out')"
+j_items=$(container_count 80 100 0 minecraft:cobblestone)
+[ "$j_items" = 0 ] || fail "the pump produced $j_items items, expected 0"
+echo "  dig 80,99,0 -> $j_dig; edge 81,99,0 -> $j_dam; outside 82,99,0 -> $j_out; items $j_items"
+
+echo "== I: enchantment coefficients =="
+overworld "fill 68 97 -2 72 101 2 minecraft:air"
+overworld "setblock 70 99 0 minecraft:stone"
+overworld "setblock 70 100 0 quarryplus:quarry"
+say "quarryplus area 70 100 0 0 1"
+ctl wait 4
+expect_info 70 100 0 "mined 0 of 1"
+i_reset() {
+    overworld "setblock 70 99 0 minecraft:stone"
+    say "quarryplus area 70 100 0 0 1"
+    ctl wait 2
+}
+# Plain baseline: trunc(1.5*25) = 37 FE.
+say "quarryplus energy 1000 70 100 0"
+ctl wait 20
+expect_info 70 100 0 "963/10000 FE"
+i_cobble=$(container_count 70 100 0 minecraft:cobblestone)
+[ "$i_cobble" = 1 ] || fail "I plain: cobblestone $i_cobble, expected 1"
+# Efficiency 5: debit trunc(1.5*25*1.379729661461215^5) = 187, capacity 60000.
+say "quarryplus enchant 5 0 0 0 70 100 0"
+ctl wait 3
+i_line=$(ctl messages 10 | jq -r '.chat[]' | grep -m1 'Quarry enchanted:' || true)
+echo "  enchant: $i_line"
+[ "$i_line" = "Quarry enchanted: efficiency 5, unbreaking 0, fortune 0, silk touch 0." ] || fail "unexpected enchant reply '$i_line'"
+expect_info 70 100 0 "/60000 FE"
+# Drain before the reset: with the plain step's FE still buffered the
+# quarry would mine the reset stone at the new rate during the reset wait.
+say "quarryplus energy 0 70 100 0"
+ctl wait 2
+i_reset
+say "quarryplus energy 10000 70 100 0"
+ctl wait 20
+expect_info 70 100 0 "9813/60000 FE"
+i_cobble=$(container_count 70 100 0 minecraft:cobblestone)
+[ "$i_cobble" = 2 ] || fail "I eff5: cobblestone $i_cobble, expected 2"
+# Unbreaking 3: trunc(37/4) via trunc(1.5*25/4) = 9 FE; capacity back to 10000.
+say "quarryplus enchant 0 3 0 0 70 100 0"
+ctl wait 3
+say "quarryplus energy 0 70 100 0"
+ctl wait 2
+i_reset
+say "quarryplus energy 1000 70 100 0"
+ctl wait 20
+expect_info 70 100 0 "991/10000 FE"
+i_cobble=$(container_count 70 100 0 minecraft:cobblestone)
+[ "$i_cobble" = 3 ] || fail "I unb3: cobblestone $i_cobble, expected 3"
+# Fortune 3: trunc(1.5*25*1.5874010519681996^3) = 150 FE (stone drops 1 cobble regardless).
+say "quarryplus enchant 0 0 3 0 70 100 0"
+ctl wait 3
+say "quarryplus energy 0 70 100 0"
+ctl wait 2
+i_reset
+say "quarryplus energy 1000 70 100 0"
+ctl wait 20
+expect_info 70 100 0 "850/10000 FE"
+i_cobble=$(container_count 70 100 0 minecraft:cobblestone)
+[ "$i_cobble" = 4 ] || fail "I fort3: cobblestone $i_cobble, expected 4"
+# Silk touch: debit 150 FE and the stone itself drops.
+say "quarryplus enchant 0 0 0 1 70 100 0"
+ctl wait 3
+say "quarryplus energy 0 70 100 0"
+ctl wait 2
+i_reset
+say "quarryplus energy 1000 70 100 0"
+ctl wait 20
+expect_info 70 100 0 "850/10000 FE"
+i_stone=$(container_count 70 100 0 minecraft:stone)
+[ "$i_stone" = 1 ] || fail "I silk: stone $i_stone, expected 1 (silk-touch drop via the enchanted tool)"
+i_cobble=$(container_count 70 100 0 minecraft:cobblestone)
+[ "$i_cobble" = 4 ] || fail "I silk: cobblestone $i_cobble, expected still 4"
+echo "  debits plain37 eff5-187(cap60000) unb3-9 fort3-150 silk-150; silk stone x$i_stone, cobble x$i_cobble"
+
+echo "== K: the bedrock module removes bottom-window bedrock for the unbreakable formula =="
+# The bottom window is (min_y, min_y+5) = -63..-60 in the Overworld: a
+# one-block dig at y=-61 is inside it, one at y=-55 is outside.
+overworld "fill 38 -64 18 50 -52 22 minecraft:air"
+overworld "setblock 40 -61 20 minecraft:bedrock"
+overworld "setblock 44 -55 20 minecraft:bedrock"
+overworld "setblock 40 -60 20 quarryplus:quarry"
+overworld "setblock 44 -54 20 quarryplus:quarry"
+say "quarryplus area 40 -60 20 0 1"
+say "quarryplus area 44 -54 20 0 1"
+ctl wait 4
+# Without the module bedrock is unbreakable: skipped, the FE kept.
+say "quarryplus energy 6000 40 -60 20"
+ctl wait 20
+expect_info 40 -60 20 "6000/10000 FE"
+expect_info 40 -60 20 "mined 0 of 1"
+k_off=$(block_name 40 -61 20)
+[ "$k_off" = "minecraft:bedrock" ] || fail "the no-module bedrock became '$k_off', expected minecraft:bedrock"
+echo "  no module: 40,-61,20 -> $k_off (FE kept)"
+# With the module the cell costs 200 x 25 x (0 + 1) = 5000 FE and becomes air.
+# Drain before the reset: with K1's 6000 FE still buffered the quarry would
+# mine during the reset window and the re-feed would overwrite the debit.
+say "quarryplus bedrock 1 40 -60 20"
+say "quarryplus energy 0 40 -60 20"
+ctl wait 2
+say "quarryplus area 40 -60 20 0 1"
+ctl wait 2
+say "quarryplus energy 6000 40 -60 20"
+ctl wait 20
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the plain 5000 FE debit under the bedrock module)"
+    expect_info 40 -60 20 "5000/10000 FE"
+else
+    expect_info 40 -60 20 "1000/10000 FE"
+fi
+expect_info 40 -60 20 "mined 1 of 1"
+k_on=$(block_name 40 -61 20)
+[ "$k_on" = "minecraft:air" ] || fail "the module bedrock became '$k_on', expected minecraft:air"
+echo "  module on: 40,-61,20 -> $k_on (5000 FE spent)"
+# Outside the bottom window the installed module does nothing.
+say "quarryplus bedrock 1 44 -54 20"
+say "quarryplus area 44 -54 20 0 1"
+ctl wait 4
+say "quarryplus energy 6000 44 -54 20"
+ctl wait 20
+expect_info 44 -54 20 "6000/10000 FE"
+expect_info 44 -54 20 "mined 0 of 1"
+k_out=$(block_name 44 -55 20)
+[ "$k_out" = "minecraft:bedrock" ] || fail "the outside-window bedrock became '$k_out', expected minecraft:bedrock"
+echo "  outside window: 44,-55,20 -> $k_out (FE kept)"
+
+echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, a block outside the area stayed, linked markers bounded a fallback dig area, authentic first-tick adoption consumed the markers, refunded 4, mined exactly 36, frame construction built 44 cells for 660 FE before digging, the placement default area framed 92 cells for 1380 FE and dug its 243-block interior down to the floor exactly, the pump drained a 2-cell chain and dammed one frame edge for 375 FE into a 2000 mB water tank, enchantment coefficients debited 187/9/150/150 FE with a 60000 capacity under efficiency 5, and the bedrock module charged 5000 FE to remove bottom-window bedrock while keeping the FE elsewhere"

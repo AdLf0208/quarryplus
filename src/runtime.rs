@@ -180,8 +180,28 @@ impl Area {
         (0..3).all(|axis| self.min[axis] <= pos[axis] && pos[axis] <= self.max[axis])
     }
 
-    /// Target `index` in dig order: top layer first, then z, then x. `None`
-    /// past the end, which is how the mining tick knows the work is done.
+    /// Whether `pos` is inside the box on X and Z, at any height: upstream
+    /// `Area.inAreaXZ` (the pump chain's horizontal bound).
+    pub fn contains_xz(&self, pos: Pos) -> bool {
+        (self.min[0] <= pos[0] && pos[0] <= self.max[0])
+            && (self.min[2] <= pos[2] && pos[2] <= self.max[2])
+    }
+
+    /// Whether `pos` lies on the box's XZ perimeter: upstream `Area.isEdge`.
+    pub fn is_edge(&self, pos: Pos) -> bool {
+        let on_x = pos[0] == self.min[0] || pos[0] == self.max[0];
+        let on_z = pos[2] == self.min[2] || pos[2] == self.max[2];
+        (on_x && on_z)
+            || (on_x && (self.min[2]..=self.max[2]).contains(&pos[2]))
+            || (on_z && (self.min[0]..=self.max[0]).contains(&pos[0]))
+    }
+
+    /// Target `index` in upstream's serpentine dig order
+    /// (`Area.QuarryDigPosIterator`): layers from the top down; within a
+    /// layer, columns run from one X edge (chosen by the layer's parity)
+    /// to the other, each column walking Z in the direction its column
+    /// parity dictates. `None` past the end, which is how the mining tick
+    /// knows the work is done.
     pub fn target(&self, index: usize) -> Option<Pos> {
         if index >= self.len() {
             return None;
@@ -191,11 +211,20 @@ impl Area {
         let per_layer = dx * dz;
         let layer = index / per_layer;
         let within = index % per_layer;
-        Some([
-            self.min[0] + (within / dz) as i32,
-            self.max[1] - layer as i32,
-            self.min[2] + (within % dz) as i32,
-        ])
+        let y = self.max[1] - layer as i32;
+        let even_y = y.rem_euclid(2) == 0;
+        let x_start = if even_y { self.min[0] } else { self.max[0] };
+        let x_step: i32 = if even_y { 1 } else { -1 };
+        let col = (within / dz) as i32;
+        let row = (within % dz) as i32;
+        let x = x_start + col * x_step;
+        let up = (x.rem_euclid(2) == 0) ^ even_y;
+        let z = if up {
+            self.min[2] + row
+        } else {
+            self.max[2] - row
+        };
+        Some([x, y, z])
     }
 }
 
@@ -252,14 +281,24 @@ pub fn marker_bounds(corners: &[Pos]) -> Option<Area> {
 /// Upstream `PowerMap.Default.QUARRY.makeFrame`: FE per frame block placed.
 pub const FRAME_COST_PER_BLOCK: i32 = 15;
 
-/// The frame perimeter cells for a dig area: the frame bounds are the dig
-/// box expanded by one on X and Z and by one at the top (the dig top is the
-/// frame top minus one, from [`marker_bounds`]' assumeY). The bottom and
-/// top layers are full rectangle perimeters; layers between them carry
-/// only the four corners — upstream `Area.quarryFramePosIterator`'s set.
-pub fn frame_cells(dig: &Area) -> Vec<Pos> {
-    let min = [dig.min[0] - 1, dig.min[1], dig.min[2] - 1];
-    let max = [dig.max[0] + 1, dig.max[1] + 1, dig.max[2] + 1];
+/// The frame bounds a bounded dig area came from: the dig box expanded by
+/// one on X and Z and by one at the top (the dig top is the frame top minus
+/// one, from [`marker_bounds`]' assumeY). Marker digs use this; placement
+/// digs carry their own frame bounds from [`placement_bounds`] because the
+/// dig extends below the frame to the floor.
+pub fn frame_bounds_of(dig: &Area) -> Area {
+    Area {
+        min: [dig.min[0] - 1, dig.min[1], dig.min[2] - 1],
+        max: [dig.max[0] + 1, dig.max[1] + 1, dig.max[2] + 1],
+    }
+}
+
+/// The frame perimeter cells for a frame box: the bottom and top layers are
+/// full rectangle perimeters; layers between them carry only the four
+/// corners — upstream `Area.quarryFramePosIterator`'s set.
+pub fn frame_cells(frame: &Area) -> Vec<Pos> {
+    let min = frame.min;
+    let max = frame.max;
     let mut cells = Vec::new();
     for y in min[1]..=max[1] {
         if y == min[1] || y == max[1] {
@@ -358,14 +397,12 @@ pub fn adoptable_link(quarry: Pos, facing: Facing, link: &[Pos]) -> bool {
 /// `facing`: upstream's static area (`QuarryBlock.setPlacedBy` else-branch:
 /// base behind the quarry, corners ±5 across and +10 behind, up 4), as
 /// `(dig, frame)`. The frame is 11×5×11; the dig interior is its 9×9
-/// column over the frame's lower four layers.
-///
-/// Deviation, recorded with the slice: upstream digs from `minY-1` down to
-/// `DigMinY` (the level's lowest buildable Y + 1, readable here via
-/// `level.dimension_type().min_y`); this port keeps its bounded-depth dig
-/// (frame height − 1 layers, the same choice marker digs make), so the
-/// interior total is 9×9×4. Vertical facings have no placement area.
-pub fn placement_bounds(quarry: Pos, facing: Facing) -> Option<(Area, Area)> {
+/// column from one layer below the frame (`frame.min.y - 1`, upstream's
+/// `digFromY` at the default `digFromMaxY=false`) down to `floor_y`
+/// (upstream's `DigMinY`: the level's lowest buildable Y + 1, read by the
+/// glue from `level.dimension_type().min_y`). A floor above the first dig
+/// layer leaves nothing to dig and yields `None`, as do vertical facings.
+pub fn placement_bounds(quarry: Pos, facing: Facing, floor_y: i32) -> Option<(Area, Area)> {
     let [opposite, counter_clockwise, clockwise] = facing.adoption_offsets()?;
     let base = [
         quarry[0] + opposite[0],
@@ -393,26 +430,186 @@ pub fn placement_bounds(quarry: Pos, facing: Facing) -> Option<(Area, Area)> {
         corner1[2].max(corner2[2]),
     ];
     let frame = Area::new(frame_min, frame_max).ok()?;
+    let dig_top = frame_min[1] - 1;
+    if floor_y > dig_top {
+        return None;
+    }
     let dig = Area::new(
-        [frame_min[0] + 1, frame_min[1], frame_min[2] + 1],
-        [frame_max[0] - 1, frame_max[1] - 1, frame_max[2] - 1],
+        [frame_min[0] + 1, floor_y, frame_min[2] + 1],
+        [frame_max[0] - 1, dig_top, frame_max[2] - 1],
     )
     .ok()?;
     Some((dig, frame))
 }
 
-/// The FE a plain break costs: upstream's no-enchantment formula
-/// `hardness * breakBlockBase`, truncated to whole FE. `None` for an
-/// unbreakable block (negative or infinite hardness). Zero hardness and NaN
-/// cost nothing, as upstream's `getBreakEnergy` returns 0 for them.
-pub fn break_cost(hardness: f32) -> Option<i32> {
-    if hardness.is_nan() {
+/// The enchantment levels a quarry breaks with (upstream: the
+/// `enchantments` component on the quarry block entity; here: four ints in
+/// its saved compound, set by `/quarryplus enchant`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Enchantments {
+    pub efficiency: i32,
+    pub unbreaking: i32,
+    pub fortune: i32,
+    pub silk_touch: bool,
+}
+
+/// Upstream `PowerMap.Default.QUARRY.breakEfficiencyCoefficient`.
+pub const EFFICIENCY_COEFF: f64 = 1.379729661461215;
+/// Upstream `PowerMap.Default.QUARRY.breakFortuneCoefficient`.
+pub const FORTUNE_COEFF: f64 = 1.5874010519681996;
+/// Upstream `PowerMap.Default.QUARRY.breakSilktouchCoefficient`.
+pub const SILK_COEFF: f64 = 4.0;
+
+/// The FE a break costs with enchantments: upstream `getBreakEnergy`
+/// (`hardness * effCoeff^efficiency / (1 + unbreaking)` times
+/// `25 * fortuneCoeff^fortune * silkCoeff^silk`), truncated to whole FE.
+/// Levels clamp at zero; the result saturates at `i32::MAX`. `None` for an
+/// unbreakable block (negative or infinite hardness); zero hardness and
+/// NaN cost nothing, as upstream returns 0 for them.
+pub fn break_cost_enchanted(hardness: f32, ench: &Enchantments) -> Option<i32> {
+    if hardness.is_nan() || hardness == 0.0 {
         return Some(0);
     }
     if hardness < 0.0 || hardness.is_infinite() {
         return None;
     }
-    Some((f64::from(hardness) * f64::from(BREAK_BLOCK_BASE)) as i32)
+    let base = f64::from(BREAK_BLOCK_BASE)
+        * FORTUNE_COEFF.powi(ench.fortune.max(0))
+        * if ench.silk_touch { SILK_COEFF } else { 1.0 };
+    let coefficient = f64::from(hardness) * EFFICIENCY_COEFF.powi(ench.efficiency.max(0))
+        / f64::from(1 + ench.unbreaking.max(0));
+    let cost = coefficient * base;
+    if cost >= f64::from(i32::MAX) {
+        Some(i32::MAX)
+    } else {
+        Some(cost as i32)
+    }
+}
+
+/// The energy capacity at an efficiency level: upstream
+/// `updateMaxEnergyWithEnchantment` multiplies the plain buffer by
+/// `1 + efficiency`.
+pub fn capacity_for(efficiency: i32) -> i32 {
+    MAX_ENERGY.saturating_mul(efficiency.max(0).saturating_add(1))
+}
+
+/// Upstream `PowerMap.Default.QUARRY.breakBlockFluid`: FE per fluid block the
+/// pump removes (or dams at a frame edge).
+pub const PUMP_FLUID_COST: i32 = 125;
+/// The most fluid cells one pump action drains. Upstream drains the whole
+/// connected chain in one action; this cap keeps one tick's work bounded and
+/// the rest drains on the next action.
+pub const MAX_PUMP_CHAIN: usize = 1024;
+
+/// The fluid cells a pump action would drain and the frame cells it would dam.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PumpPlan {
+    pub chain: Vec<Pos>,
+    pub edges: Vec<Pos>,
+}
+
+impl PumpPlan {
+    /// The FE the action costs: [`PUMP_FLUID_COST`] per drained or dammed
+    /// cell, or `None` when the count cannot be a cost.
+    pub fn cost(&self) -> Option<i32> {
+        let cells = self.chain.len().checked_add(self.edges.len())?;
+        i32::try_from(cells).ok()?.checked_mul(PUMP_FLUID_COST)
+    }
+}
+
+/// The connected fluid cells from `start`, as upstream `Area.getChainBlocks`:
+/// a breadth-first search through fluid cells in the four horizontal
+/// directions and up (never down), bounded to `frame`'s XZ and to `max_y`
+/// (the level's build top), and capped at [`MAX_PUMP_CHAIN`] cells.
+pub fn pump_chain(
+    frame: &Area,
+    start: Pos,
+    max_y: i32,
+    is_fluid: impl Fn(Pos) -> bool,
+) -> Vec<Pos> {
+    const DIRECTIONS: [Pos; 5] = [[0, 0, 1], [0, 0, -1], [1, 0, 0], [-1, 0, 0], [0, 1, 0]];
+    let mut counted: Vec<Pos> = Vec::new();
+    let mut checked: std::collections::HashSet<Pos> = std::collections::HashSet::new();
+    let mut search = vec![start];
+    while !search.is_empty() && counted.len() < MAX_PUMP_CHAIN {
+        let mut next = Vec::new();
+        for pos in search {
+            if !checked.insert(pos) {
+                continue;
+            }
+            if !is_fluid(pos) {
+                continue;
+            }
+            counted.push(pos);
+            if counted.len() >= MAX_PUMP_CHAIN {
+                break;
+            }
+            for offset in DIRECTIONS {
+                let neighbour = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
+                if frame.contains_xz(neighbour)
+                    && neighbour[1] <= max_y
+                    && !checked.contains(&neighbour)
+                {
+                    next.push(neighbour);
+                }
+            }
+        }
+        search = next;
+    }
+    counted
+}
+
+/// The frame cells around `pos` that upstream `Area.getEdgeForPos` returns:
+/// the eight horizontal neighbours of a dig-border cell that lie on
+/// `frame`'s XZ perimeter. `frame` is the frame box (the dig box grown by one).
+pub fn pump_edges(frame: &Area, pos: Pos) -> Vec<Pos> {
+    let on_x = pos[0] == frame.min[0] + 1 || pos[0] == frame.max[0] - 1;
+    let on_z = pos[2] == frame.min[2] + 1 || pos[2] == frame.max[2] - 1;
+    if !on_x && !on_z {
+        return Vec::new();
+    }
+    [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+        [1, 0, 1],
+        [-1, 0, 1],
+        [-1, 0, -1],
+        [1, 0, -1],
+    ]
+    .iter()
+    .map(|offset| [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]])
+    .filter(|neighbour| frame.is_edge(*neighbour))
+    .collect()
+}
+
+/// A mod fluid tank's saved contents: one fluid and its amount in millibuckets
+/// (the engine's `fluids` list entry).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tank {
+    pub fluid: Option<String>,
+    pub amount: i32,
+}
+
+/// Fill `tank` with `amount` of `fluid` up to `capacity`, answering the
+/// millibuckets accepted. A tank holds one fluid at a time, so another fluid
+/// is refused.
+pub fn fill_tank(tank: &mut Tank, fluid: &str, amount: i32, capacity: i32) -> i32 {
+    if amount <= 0 || capacity <= 0 {
+        return 0;
+    }
+    if let Some(held) = &tank.fluid
+        && held != fluid
+    {
+        return 0;
+    }
+    let accepted = amount.min((capacity - tank.amount).max(0));
+    if accepted > 0 {
+        tank.fluid = Some(fluid.to_owned());
+        tank.amount += accepted;
+    }
+    accepted
 }
 
 /// The saved progress of one quarry: its FE buffer, its position in the dig
@@ -426,6 +623,8 @@ pub struct Mining {
     pub cursor: usize,
     pub mined: u32,
     pub skipped: u32,
+    /// Fluid cells the pump has drained (0 while no pump module is installed).
+    pub pumped: u32,
     pub finished: bool,
 }
 
@@ -479,6 +678,76 @@ pub fn tick(machine: &mut Mining, area: &Area, cost: Option<i32>) -> Tick {
         machine.finished = true;
     }
     Tick::Broke { pos, cost }
+}
+
+/// One pump action: pay the plan's FE, advance past the target and count the
+/// drained cells. `None` when the buffer cannot pay (upstream force-charges
+/// into the negative; this port waits), leaving the machine untouched.
+pub fn pump(machine: &mut Mining, area: &Area, plan: &PumpPlan) -> Option<i32> {
+    if machine.finished {
+        return None;
+    }
+    let cost = plan.cost()?;
+    if machine.energy < cost {
+        return None;
+    }
+    machine.energy -= cost;
+    machine.progress = 0;
+    machine.cursor += 1;
+    machine.pumped = machine
+        .pumped
+        .saturating_add(u32::try_from(plan.chain.len()).unwrap_or(u32::MAX));
+    if machine.cursor >= area.len() {
+        machine.finished = true;
+    }
+    Some(cost)
+}
+
+/// Upstream `PowerMap.getBreakEnergy`'s unbreakable branch multiplies the base
+/// break cost by this factor: `200 * breakBlockBase * (efficiency + 1)`.
+pub const BEDROCK_BREAK_FACTOR: i32 = 200;
+
+/// The FE one bedrock removal costs with the bedrock module: upstream's
+/// unbreakable branch, `200 * breakBlockBase * (efficiency + 1)`. Unbreaking,
+/// fortune and silk touch do not enter it.
+pub fn bedrock_cost(efficiency: i32) -> i32 {
+    BEDROCK_BREAK_FACTOR
+        .saturating_mul(BREAK_BLOCK_BASE)
+        .saturating_mul(efficiency.max(0).saturating_add(1))
+}
+
+/// Whether the bedrock module may remove bedrock at `y` (upstream
+/// `QuarryEntity.breakBlockModuleOverride`): only the five layers above the
+/// world bottom, and in the Nether (the default config removes no top bedrock)
+/// only between Y 122 and 127.
+pub fn bedrock_removable(y: i32, min_y: i32, dimension_id: &str) -> bool {
+    if y <= min_y || y >= min_y.saturating_add(5) {
+        return false;
+    }
+    if dimension_id == "minecraft:the_nether" {
+        return y > 122 && y < 127;
+    }
+    true
+}
+
+/// One bedrock-removal action: pay the module's FE, advance past the target and
+/// count it mined. `None` when the buffer cannot pay (upstream force-charges
+/// into the negative; this port waits), leaving the machine untouched.
+pub fn remove_bedrock(machine: &mut Mining, area: &Area, cost: i32) -> Option<i32> {
+    if machine.finished {
+        return None;
+    }
+    if machine.energy < cost {
+        return None;
+    }
+    machine.energy -= cost;
+    machine.progress = 0;
+    machine.cursor += 1;
+    machine.mined = machine.mined.saturating_add(1);
+    if machine.cursor >= area.len() {
+        machine.finished = true;
+    }
+    Some(cost)
 }
 
 /// One item stack as the drop plan counts it (no components: the support
@@ -675,8 +944,8 @@ mod tests {
 
     #[test]
     fn frame_cells_are_the_perimeter_layers_and_corner_columns() {
-        let dig = Area::new([47, 100, -1], [49, 103, 1]).expect("a valid dig area");
-        let cells = frame_cells(&dig);
+        let frame = Area::new([46, 100, -2], [50, 104, 2]).expect("a valid frame area");
+        let cells = frame_cells(&frame);
         // Frame [46,100,-2]..[50,104,2]: two full perimeters of 16 plus
         // three corner-only layers of 4.
         assert_eq!(cells.len(), 44);
@@ -697,8 +966,8 @@ mod tests {
 
     #[test]
     fn frame_place_list_skips_the_quarry_and_existing_frame() {
-        let dig = Area::new([47, 100, -1], [49, 103, 1]).expect("a valid dig area");
-        let cells = frame_cells(&dig);
+        let frame = Area::new([46, 100, -2], [50, 104, 2]).expect("a valid frame area");
+        let cells = frame_cells(&frame);
         let quarry = [46, 100, -2];
         let existing = [[48, 100, -2]];
         let pending = frame_place_list(&cells, quarry, &existing);
@@ -719,35 +988,38 @@ mod tests {
 
     #[test]
     fn placement_bounds_north_is_the_11x5x11_frame_with_9x9_interior() {
-        let (dig, frame) =
-            placement_bounds([60, 100, 0], Facing::North).expect("a north quarry bounds an area");
+        let (dig, frame) = placement_bounds([60, 100, 0], Facing::North, -63)
+            .expect("a north quarry bounds an area");
         assert_eq!(frame.min, [55, 100, 1]);
         assert_eq!(frame.max, [65, 104, 11]);
-        assert_eq!(dig.min, [56, 100, 2]);
-        assert_eq!(dig.max, [64, 103, 10]);
-        assert_eq!(dig.len(), 9 * 4 * 9);
-        assert_eq!(frame_cells(&dig).len(), 92);
+        assert_eq!(dig.min, [56, -63, 2]);
+        assert_eq!(dig.max, [64, 99, 10]);
+        assert_eq!(dig.len(), 9 * 163 * 9);
+        assert!(dig.contains([60, -63, 6]), "the floor layer is dug");
+        assert!(!dig.contains([60, -64, 6]), "below the floor is not dug");
+        assert!(!dig.contains([60, 100, 6]), "the frame layer is not dug");
+        assert_eq!(frame_cells(&frame).len(), 92);
     }
 
     #[test]
     fn placement_bounds_rotate_with_facing() {
-        let (dig, frame) =
-            placement_bounds([60, 100, 0], Facing::South).expect("a south quarry bounds an area");
+        let (dig, frame) = placement_bounds([60, 100, 0], Facing::South, -63)
+            .expect("a south quarry bounds an area");
         assert_eq!(frame.min, [55, 100, -11]);
         assert_eq!(frame.max, [65, 104, -1]);
-        assert_eq!(dig.len(), 324);
-        let (dig, frame) =
-            placement_bounds([60, 100, 0], Facing::East).expect("an east quarry bounds an area");
+        assert_eq!(dig.len(), 9 * 163 * 9);
+        let (dig, frame) = placement_bounds([60, 100, 0], Facing::East, -63)
+            .expect("an east quarry bounds an area");
         assert_eq!(frame.min, [49, 100, -5]);
         assert_eq!(frame.max, [59, 104, 5]);
-        assert_eq!(dig.len(), 324);
-        let (dig, frame) =
-            placement_bounds([60, 100, 0], Facing::West).expect("a west quarry bounds an area");
+        assert_eq!(dig.len(), 9 * 163 * 9);
+        let (dig, frame) = placement_bounds([60, 100, 0], Facing::West, -63)
+            .expect("a west quarry bounds an area");
         assert_eq!(frame.min, [61, 100, -5]);
         assert_eq!(frame.max, [71, 104, 5]);
-        assert_eq!(dig.len(), 324);
-        assert_eq!(placement_bounds([60, 100, 0], Facing::Up), None);
-        assert_eq!(placement_bounds([60, 100, 0], Facing::Down), None);
+        assert_eq!(dig.len(), 9 * 163 * 9);
+        assert_eq!(placement_bounds([60, 100, 0], Facing::Up, -63), None);
+        assert_eq!(placement_bounds([60, 100, 0], Facing::Down, -63), None);
     }
 
     #[test]
@@ -759,23 +1031,31 @@ mod tests {
     }
 
     #[test]
-    fn targets_are_top_down_then_z_then_x() {
+    fn targets_serpentine_per_layer_from_the_top() {
         let area = Area::new([0, 0, 0], [1, 1, 1]).expect("a valid area");
         let got: Vec<[i32; 3]> = (0..area.len()).filter_map(|i| area.target(i)).collect();
         assert_eq!(
             got,
             vec![
+                [1, 1, 1],
+                [1, 1, 0],
                 [0, 1, 0],
                 [0, 1, 1],
-                [1, 1, 0],
-                [1, 1, 1],
-                [0, 0, 0],
                 [0, 0, 1],
+                [0, 0, 0],
                 [1, 0, 0],
                 [1, 0, 1],
             ]
         );
         assert_eq!(area.target(area.len()), None);
+    }
+
+    #[test]
+    fn serpentine_starts_at_the_far_corner_on_odd_negative_layers() {
+        let area = Area::new([56, -63, 2], [64, -63, 10]).expect("a valid area");
+        assert_eq!(area.target(0), Some([64, -63, 2]));
+        assert_eq!(area.target(1), Some([64, -63, 3]));
+        assert_eq!(area.target(80), Some([56, -63, 10]));
     }
 
     #[test]
@@ -792,13 +1072,77 @@ mod tests {
 
     #[test]
     fn break_costs_follow_the_no_enchantment_formula() {
-        assert_eq!(break_cost(1.5), Some(37));
-        assert_eq!(break_cost(3.0), Some(75));
-        assert_eq!(break_cost(0.0), Some(0));
-        assert_eq!(break_cost(f32::NAN), Some(0));
-        assert_eq!(break_cost(-1.0), None);
-        assert_eq!(break_cost(f32::INFINITY), None);
-        assert_eq!(break_cost(f32::NEG_INFINITY), None);
+        let plain = Enchantments::default();
+        assert_eq!(break_cost_enchanted(1.5, &plain), Some(37));
+        assert_eq!(break_cost_enchanted(3.0, &plain), Some(75));
+        assert_eq!(break_cost_enchanted(0.0, &plain), Some(0));
+        assert_eq!(break_cost_enchanted(f32::NAN, &plain), Some(0));
+        assert_eq!(break_cost_enchanted(-1.0, &plain), None);
+        assert_eq!(break_cost_enchanted(f32::INFINITY, &plain), None);
+        assert_eq!(break_cost_enchanted(f32::NEG_INFINITY, &plain), None);
+    }
+
+    #[test]
+    fn enchanted_costs_match_the_upstream_coefficients() {
+        let stone = 1.5;
+        let plain = Enchantments::default();
+        assert_eq!(break_cost_enchanted(stone, &plain), Some(37));
+        let eff5 = Enchantments {
+            efficiency: 5,
+            ..plain
+        };
+        assert_eq!(break_cost_enchanted(stone, &eff5), Some(187));
+        let unb3 = Enchantments {
+            unbreaking: 3,
+            ..plain
+        };
+        assert_eq!(break_cost_enchanted(stone, &unb3), Some(9));
+        let fort3 = Enchantments {
+            fortune: 3,
+            ..plain
+        };
+        assert_eq!(break_cost_enchanted(stone, &fort3), Some(150));
+        let silk = Enchantments {
+            silk_touch: true,
+            ..plain
+        };
+        assert_eq!(break_cost_enchanted(stone, &silk), Some(150));
+        let combined = Enchantments {
+            efficiency: 5,
+            unbreaking: 3,
+            fortune: 3,
+            silk_touch: false,
+        };
+        assert_eq!(break_cost_enchanted(stone, &combined), Some(187));
+    }
+
+    #[test]
+    fn enchanted_cost_edges_clamp_and_saturate() {
+        let plain = Enchantments::default();
+        assert_eq!(break_cost_enchanted(f32::NAN, &plain), Some(0));
+        assert_eq!(break_cost_enchanted(0.0, &plain), Some(0));
+        assert_eq!(break_cost_enchanted(-1.0, &plain), None);
+        assert_eq!(break_cost_enchanted(f32::INFINITY, &plain), None);
+        let negative = Enchantments {
+            efficiency: -2,
+            unbreaking: -1,
+            fortune: -1,
+            silk_touch: false,
+        };
+        assert_eq!(break_cost_enchanted(1.5, &negative), Some(37));
+        let huge = Enchantments {
+            efficiency: 1000,
+            ..plain
+        };
+        assert_eq!(break_cost_enchanted(1.5, &huge), Some(i32::MAX));
+    }
+
+    #[test]
+    fn capacity_multiplies_by_one_plus_efficiency() {
+        assert_eq!(capacity_for(0), 10_000);
+        assert_eq!(capacity_for(5), 60_000);
+        assert_eq!(capacity_for(-3), 10_000);
+        assert_eq!(capacity_for(i32::MAX), i32::MAX);
     }
 
     #[test]
@@ -972,5 +1316,201 @@ mod tests {
         }
         assert_eq!(allowed, MAX_EXAMINED_PER_TICK);
         assert!(!examined.try_one(), "the budget never grows");
+    }
+
+    fn fluid_set(cells: &[Pos]) -> impl Fn(Pos) -> bool + '_ {
+        move |pos| cells.contains(&pos)
+    }
+
+    #[test]
+    fn pump_chain_floods_connected_fluid_without_going_down() {
+        // The frame around a 3x3 dig: the chain's XZ bounds are the frame's.
+        let frame = Area::new([0, 10, 0], [4, 14, 4]).expect("a valid frame");
+        let fluid = [
+            [2, 10, 2], // start
+            [2, 10, 3], // +Z
+            [2, 10, 1], // -Z
+            [2, 11, 3], // +Y from a fluid cell
+            [2, 9, 2],  // below the start: the chain never expands DOWN
+            [6, 10, 2], // outside the frame's XZ bounds
+            [2, 12, 3], // above max_y
+        ];
+        let chain = pump_chain(&frame, [2, 10, 2], 11, fluid_set(&fluid));
+        assert_eq!(chain.len(), 4, "chain: {chain:?}");
+        assert!(chain.contains(&[2, 10, 2]));
+        assert!(chain.contains(&[2, 10, 3]));
+        assert!(chain.contains(&[2, 10, 1]));
+        assert!(chain.contains(&[2, 11, 3]));
+        assert!(!chain.contains(&[2, 9, 2]), "no DOWN direction");
+        assert!(!chain.contains(&[6, 10, 2]), "outside the area's XZ");
+        assert!(!chain.contains(&[2, 12, 3]), "above max_y");
+    }
+
+    #[test]
+    fn pump_chain_is_bounded_by_the_action_cap() {
+        let frame = Area::new([0, 0, 0], [100, 0, 10]).expect("a wide frame");
+        let chain = pump_chain(&frame, [50, 0, 5], 0, |p| {
+            (0..=100).contains(&p[0]) && (0..=10).contains(&p[2]) && p[1] == 0
+        });
+        assert_eq!(chain.len(), MAX_PUMP_CHAIN);
+    }
+
+    #[test]
+    fn pump_edges_are_the_frame_perimeter_neighbours() {
+        let frame = Area::new([0, 10, 0], [4, 14, 4]).expect("a valid frame");
+        let edges = pump_edges(&frame, [1, 10, 1]);
+        assert_eq!(edges.len(), 5, "edges: {edges:?}");
+        for expected in [[0, 10, 0], [0, 10, 1], [0, 10, 2], [1, 10, 0], [2, 10, 0]] {
+            assert!(
+                edges.contains(&expected),
+                "missing {expected:?} in {edges:?}"
+            );
+        }
+        assert!(pump_edges(&frame, [2, 10, 2]).is_empty(), "interior cell");
+    }
+
+    #[test]
+    fn pump_plan_costs_125_fe_a_cell() {
+        let plan = PumpPlan {
+            chain: vec![[0, 0, 0]; 10],
+            edges: vec![[1, 0, 0]],
+        };
+        assert_eq!(plan.cost(), Some(1375));
+        assert_eq!(PumpPlan::default().cost(), Some(0));
+    }
+
+    #[test]
+    fn pumping_charges_advances_and_counts() {
+        let area = Area::new([0, 0, 0], [2, 0, 0]).expect("a valid area");
+        let plan = PumpPlan {
+            chain: vec![[0, 0, 0], [1, 0, 0]],
+            edges: vec![[0, 0, 1]],
+        };
+        let mut machine = Mining {
+            energy: 1000,
+            ..Mining::default()
+        };
+        assert_eq!(pump(&mut machine, &area, &plan), Some(375));
+        assert_eq!(machine.energy, 625);
+        assert_eq!(machine.cursor, 1);
+        assert_eq!(machine.pumped, 2);
+        let mut poor = Mining {
+            energy: 100,
+            ..Mining::default()
+        };
+        assert_eq!(pump(&mut poor, &area, &plan), None);
+        assert_eq!(
+            poor,
+            Mining {
+                energy: 100,
+                ..Mining::default()
+            },
+            "nothing changes without the FE"
+        );
+    }
+
+    #[test]
+    fn a_tank_keeps_one_fluid_and_clamps_to_its_capacity() {
+        let mut tank = Tank::default();
+        assert_eq!(fill_tank(&mut tank, "minecraft:water", 1000, 16000), 1000);
+        assert_eq!(tank.amount, 1000);
+        assert_eq!(fill_tank(&mut tank, "minecraft:water", 500, 16000), 500);
+        assert_eq!(tank.amount, 1500);
+        assert_eq!(
+            fill_tank(&mut tank, "minecraft:lava", 1000, 16000),
+            0,
+            "one fluid per tank"
+        );
+        assert_eq!(tank.fluid.as_deref(), Some("minecraft:water"));
+        assert_eq!(fill_tank(&mut tank, "minecraft:water", 20000, 16000), 14500);
+        assert_eq!(tank.amount, 16000);
+    }
+
+    #[test]
+    fn the_bedrock_module_costs_upstreams_unbreakable_formula() {
+        // 200 x breakBlockBase(25) x (efficiency + 1).
+        assert_eq!(bedrock_cost(0), 5000);
+        assert_eq!(bedrock_cost(1), 10000);
+        assert_eq!(bedrock_cost(5), 30000);
+        assert_eq!(
+            bedrock_cost(-3),
+            5000,
+            "a negative level clamps like the other formulas"
+        );
+    }
+
+    #[test]
+    fn bedrock_is_removable_only_in_upstreams_windows() {
+        // Overworld, min_y -64: only the five layers above the bottom window.
+        assert!(!bedrock_removable(-64, -64, "minecraft:overworld"));
+        assert!(bedrock_removable(-63, -64, "minecraft:overworld"));
+        assert!(bedrock_removable(-60, -64, "minecraft:overworld"));
+        assert!(!bedrock_removable(-59, -64, "minecraft:overworld"));
+        // Nether, min_y 0: the default config also needs 122 < y < 127, so the
+        // bottom window (1..4) is excluded and nothing is removable by default.
+        for y in [1, 2, 4, 123, 126, 127, 128] {
+            assert!(
+                !bedrock_removable(y, 0, "minecraft:the_nether"),
+                "y {y} in the nether"
+            );
+        }
+        // A dimension whose bottom sits just below the top window shows both
+        // conditions applying together.
+        assert!(bedrock_removable(124, 120, "minecraft:the_nether"));
+    }
+
+    #[test]
+    fn removing_bedrock_charges_all_or_nothing_and_counts_it() {
+        let area = Area::new([0, -61, 0], [0, -61, 0]).expect("a one-block area");
+        let mut machine = Mining {
+            energy: 4999,
+            ..Mining::default()
+        };
+        assert_eq!(remove_bedrock(&mut machine, &area, 5000), None);
+        assert_eq!(
+            machine,
+            Mining {
+                energy: 4999,
+                ..Mining::default()
+            },
+            "nothing changes without the FE"
+        );
+        machine.energy = 5000;
+        assert_eq!(remove_bedrock(&mut machine, &area, 5000), Some(5000));
+        assert_eq!(machine.energy, 0);
+        assert_eq!(machine.mined, 1);
+        assert!(machine.finished);
+    }
+
+    #[test]
+    fn repeat_count_is_one_plus_the_module_stack() {
+        assert_eq!(repeat_count(0), 1, "no module is the plain single action");
+        assert_eq!(repeat_count(1), 2);
+        assert_eq!(repeat_count(5), 6);
+        assert_eq!(repeat_count(-3), 1, "a negative stack clamps to none");
+        assert_eq!(repeat_count(i32::MAX), MAX_REPEAT_STACK + 1);
+    }
+
+    #[test]
+    fn repeats_allow_one_extra_action_per_stack_within_the_area() {
+        let area = Area::new([0, 0, 0], [9, 0, 0]).expect("a ten-block area");
+        let mut none = Repeats::new(0);
+        assert!(none.take(&area, 0), "the first action always runs");
+        assert!(!none.take(&area, 1), "no module is one action per tick");
+        let mut one = Repeats::new(1);
+        assert!(one.take(&area, 0));
+        assert!(one.take(&area, 1));
+        assert!(!one.take(&area, 2), "a stack of one is two actions");
+    }
+
+    #[test]
+    fn a_repeat_never_passes_a_finished_area() {
+        let area = Area::new([0, 0, 0], [0, 0, 0]).expect("a one-block area");
+        let mut repeats = Repeats::new(5);
+        assert!(repeats.take(&area, 0));
+        assert!(
+            !repeats.take(&area, area.len()),
+            "past the end, even with budget left"
+        );
     }
 }

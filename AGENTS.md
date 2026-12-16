@@ -6,6 +6,7 @@ This is a **flat SDK package** (mod API 0.2): `horizon-mod.toml` + `Cargo.toml` 
 so there is no `compatibility.json`, `mixins/<id>/`, `horizon-mixin.toml`, plan/injection
 schema or `rust-toolchain.toml` here, and none of them should be recreated.
 
+Placement superseded by root AGENTS.md GH-primary ruling 2026-12-15: hosted pipeline first; local/remote fallback only per exact leg — placement lines below do not apply.
 > **Build slots (v2):** a compile step goes through the campaign runner
 > (`ports/tools/build-slot.sh` from the campaign root). It **blocks in the kernel** until a
 > slot is free, so **never poll and never background a build**; a timeout exits **75**. It

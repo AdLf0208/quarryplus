@@ -82,17 +82,20 @@ the carried block/item/recipe/loot/lang/models/textures/pickaxe tag.
    frames/markers and authentic-linkage sections), but there is no marker
    block entity or connected status, no flexible/chunk markers, and frame
    construction covers marker-adopted and placement-default areas (0.2.5–
-   0.2.6). The placement default is upstream's 11 × 11 × 5 frame / 9 × 9
-   interior, but dug only over the frame's four layers (bounded floor)
-   instead of down to `minBuildHeight + 1`; the centred 3 × 3 × 8 shaft
+   0.2.7). The placement default is upstream's 11 × 11 × 5 frame / 9 × 9
+   interior dug down to the `DigMinY` floor (0.2.7); marker and command
+   digs remain bounded by their frames, and the centred 3 × 3 × 8 shaft
    survives only as the `/area` command's shape.
 2. **No mining animation.** Upstream moves an animated head at 1 FE/block and
    breaks on arrival; this port charges the whole break at the end of a fixed
    four-tick budget.
-3. **No enchantments/upgrades.** The break cost is the no-enchantment
-   `25 × hardness`; efficiency/unbreaking/fortune/silk-touch coefficients,
-   modules (pump, bedrock, filter, repeat-tick, exp) and the creative variants
-   are not implemented.
+3. **Enchantment coefficients landed in 0.2.8; modules have not.** Break
+   cost follows upstream's efficiency/unbreaking/fortune/silk formula and
+   capacity multiplies by `1 + efficiency` (levels set by
+   `/quarryplus enchant`, stored on the block entity — upstream carries them
+   as an item component, see the enchantments section). Modules (pump,
+   bedrock, filter, repeat-tick, exp), the animated head's efficiency
+   travel factor, and the creative variants are not implemented.
 4. **No fluids, bedrock, XP, item-entity sweep or chest minecarts.** Fluids are
    skipped (the pump module is absent); the x/z % 3 drop sweep, experience and
    minecart modules are gaps.
@@ -1113,3 +1116,421 @@ first floor layer untouched), FE debits stay 37/block after the frame;
 state survives the deeper box within the per-tick examined budget, whether
 the End/Nether min_y values (0/0) change the shaft shape, and frame
 construction interaction when the dig extends far below the frame.
+
+## DigMinY floor + serpentine (2026-12-15, version 0.2.7)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+Gate first (`gate-digminy.txt`, before any edit; upstream re-cloned at
+v21.1.165, deleted after findings). Upstream floor/stop: `DigMinY.java`
+getMinY = minBuildHeight+1; stop in `QuarryEntity` moveHead tail (layer
+exhausted → next layer while `minY < targetY`, else FINISHED — lowest dig
+layer is exactly minY); start `digFromY = minY-1` at default
+digFromMaxY=false (`QuarryConfigLoader.java:119`, `QuarryEntity.java:533`).
+Serpentine (`Area.java:247-289`): start column by layer parity, per-column
+Z direction by (x even)^(y even), initZ by the same parity — ported as a
+closed form in `Area::target` for every dig (totals invariant; unit order
+tests updated and stated). Landed at gate: `Area::target` top-down z-x,
+cursor persisted in NBT with a 64-examination per-tick budget (deep box is
+cursor-safe by index arithmetic); bounded digs in `marker_bounds` and
+`placement_bounds`; `frame_cells(dig)` expanded the dig box (wrong once
+digs extend below the frame). Level read: `level.dimension_type(host)`
+→ `LevelDimensionType.min_y` (Overworld live value −64 in the harness;
+Nether/End shapes flow through the same live read, no per-dimension code).
+
+Landed subset: placement digs now run from `frame.min.y − 1` down to
+`floor = min_y + 1` read live at the fresh tick (`placement_bounds(pos,
+facing, floor)`; floor above the first dig layer → `None` → legacy
+default). Frame bounds are carried explicitly (`frame_cells(frame)`;
+adoption stores the expanded frame, placement stores its frame, in NBT
+`frameMinX..frameMaxZ`; pre-0.2.7 engines fall back to expanding the dig).
+Marker and command digs remain frame-bounded (recorded deviation: upstream
+applies DigMinY to every area; F/G/A–E numbers intact by design).
+
+Evidence (0.2.7, 49,451 B, sha256
+`3a76717e75ecb4f41227fe4a28c396e957705dfab4a9617b9131cb46e6e24dba`):
+**GH-primary hosted pipeline** (manual template flow — `gh-slice.sh` absent
+at gate; author repo `AdLf0208/quarryplus` branch
+`test/github-actions-quarryplus`, template adapted with craft/control/
+package steps): run **49531257788** e2e job green (default/SELFTEST/craft/
+control/package steps all ✓) but ladder job failed `fmt --check` only;
+fmt fixes pushed, run **49546084057 fully green** (ladder fmt/test/clippy +
+e2e, 9m33s). Logs mirrored to
+`ports/_shared/evidence/github-actions-probes/quarryplus/run-49531257788/`
+and `…/run-49546084057/` and into this port's repin evidence dir. TDD
+red/green iteration ran forwarded before the slot removal landed mid-slice
+(red `EXIT:101`, green **38 passed** incl. hosted ladder unit.log);
+delivered `.hmod` materialised by a local rebuild after the fmt fix —
+sha256 identical to the hosted package build (`3a76717e…`, cmp-clean ×2
+both places); check/fits hosted + verify-sdk-package 1/1 local.
+`ports/quarryplus/AGENTS.md` GH-primary pointer line verified present and
+preserved (this slice did not edit that file).
+
+In-game hosted default A–H PASS + EXIT:0: E pre-link total now
+`mined 0 of 13203` (placement dig to floor at y=100); F/G exact as 0.2.6
+(F final 8 FE, G census 44/660). H redesigned low: quarry `(60,-60,0)`,
+placement total **T=243** quoted from the level read (`min_y+1=-63`,
+layers −61..−63 × 81) in the info line itself; census 0 at FE 0, feed
+10000 → census **92**, FE identity `FE + 37×mined == 8620`; stall exact
+`232 of 243` at 36 FE with serpentine evidence (`57,-63,4` air dug,
+`57,-63,2` stone not yet — column x=57 walks z=10→4 done of 9); refeed →
+`243 of 243`, `9593/10000 FE`, container cobblestone **243**, below-floor
+probe `(60,-64,6)` still stone, outside column stone. SELFTEST=1 FAIL +
+EXIT:1 at H: `placement total is 243, expected 324 (selftest flip;
+observed T 243)`. CONTROL FAIL + EXIT:1 hosted. Craft probe PASS hosted
+(both recipes exact). No screenshots (headless; no visual claim).
+
+Coverage: DigMinY floor stop — tested (H floor layer dug, below-floor
+stone intact, T from live read); serpentine order — tested (unit sequences
+incl. odd negative layer + H stall cells); deep-box cursor/budget —
+tested (H completion through stall+refeed); frame below-floor interaction
+— tested (H frame census at top, dig below); marker/command bounded digs
+— unchanged deviation (F/G/A–E exact); End/Nether min_y shapes — read
+mechanism only (no per-dimension leg; recorded).
+
+### Changelog for 0.2.7
+
+> DigMinY floor and serpentine dig order: placement-default digs now
+> continue below the frame to the level floor (min_y+1, read live), and
+> every dig follows upstream's serpentine order. Marker and command digs
+> remain frame-bounded.
+
+## Next slice
+
+Enchantments/upgrades — gap 3 above (efficiency/unbreaking/fortune/
+silk-touch coefficients on the 25×hardness break cost and the 1+efficiency
+energy-capacity multiplier, `PowerMap` coefficients re-derived). Assertion:
+with an efficiency-enchanted source in the harness (gate first how a
+quarry picks up enchantments at this pin — item component vs command-set
+energy capacity), a stone break debits exactly `trunc(1.5 × 25 ×
+efficiencyCoeff^level)` FE and the info buffer reads the multiplied
+capacity; `SELFTEST=1` flip of the debit FAILs EXIT:1. Gate first:
+enchanted-stack reads on the quarry item at this pin, whether the capacity
+multiplier applies at placement only (upstream `updateMaxEnergyWith-
+Enchantment` at setPlacedBy), and silk-touch drop behaviour through
+`destroy_block` with a tool stack.
+
+## Enchantments (2026-12-15, version 0.2.8)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+Gate first (`gate-enchantments.txt`, before any edit; upstream re-cloned at
+v21.1.165, deleted after findings). Formula re-derived: `PowerMap.java`
+getBreakEnergy — `base = 25 × fortuneCoeff^fortune × silkCoeff^silk`,
+`coefficient = hardness × effCoeff^efficiency / (1 + max(0, unbreaking))`,
+cost = trunc(coefficient × base) FE (upstream internal ×ONE_FE cancels);
+constants from `Default.QUARRY` (:121-133): eff 1.379729661461215,
+fortune 1.5874010519681996, silk 4.0. Stone (1.5): plain 37, eff5 **187**,
+unb3 **9**, fort3 **150**, silk **150**. Capacity:
+`updateMaxEnergyWithEnchantment` (`QuarryEntity.java:224-227`) =
+`maxEnergy × (1 + efficiency)`, applied at placement; levels read at every
+break from the BE's `enchantments` component (`getEnchantments` :802-806,
+break debit :606-611, fake pickaxe enchanted :586). Landed at gate: plain
+`break_cost`, const capacity everywhere, plain tool.
+
+Landed subset and deviations: pure `break_cost_enchanted` +
+`capacity_for` (levels clamp ≥0 in the formula; command clamps 0..255 =
+`ItemEnchantments.MAX_LEVEL`). Levels live in BE NBT ints set by the new
+operator command `/quarryplus enchant <eff> <unb> <fort> <silk> <pos>`
+(upstream carries them as a block-item component transferred at placement —
+save-to-item class, not ported; debit-time read dynamics identical).
+Capacity applies to the internal buffer clamp, the `/energy` command and
+the info denominator; the registered energy domain stays 10,000 (cable
+insert cap not per-block-entity dynamic — recorded). The destroy tool
+carries the levels as its `minecraft:enchantments` component
+(`set_components`, actuallyadditions precedent); upstream's extra custom
+pickaxe-enchantment marker is not added (recorded). Move-head efficiency
+travel factor not ported (slice-1 timing deviation stands).
+
+Evidence (0.2.8, 51,182 B, sha256
+`9a14391c5f95af31f022bd03f77eaa5cba8caac52c0a722f666e993183560a91`):
+**GH-primary hosted** via `gh-slice.sh` (landed this slice; manual
+workflow amendments on the test branch for package/craft/control steps).
+Run 49531257788: e2e job green, ladder fmt-only fail. Run **49546084057
+fully green** (ladder fmt/test/clippy + e2e incl. package ×2/check/fits,
+default, SELFTEST, craft, control). TDD red hosted in run 49531257788's
+ladder lineage (compile fail on missing APIs at push 9f5587d, mirrored in
+`github-actions-probes/quarryplus/run-49531257788` fmt.log lineage) and
+green **41 passed** in run 49546084057's ladder. Delivered `.hmod`
+materialised by local rebuild on the fmt-fixed tree — sha256 identical to
+hosted (`9a14391c…`, cmp-clean ×2 both places); verify-sdk-package 1/1.
+`ports/quarryplus/AGENTS.md` GH-primary pointer verified present, untouched.
+
+In-game hosted default A–I PASS + EXIT:0: plain debit 37 (`963/10000`);
+efficiency 5 — feedback `Quarry enchanted: efficiency 5, unbreaking 0,
+fortune 0, silk touch 0.`, denominator `/60000 FE`, debit **187**
+(`9813/60000`); unbreaking 3 debit **9** (`991/10000`); fortune 3 debit
+**150** (`850/10000`, cobble still +1 as vanilla stone fortune); silk
+debit **150** with container `minecraft:stone x1` (silk drop through the
+enchanted tool proven) and cobblestone still 4. One named identical-bytes
+rerun: first I run mined during the reset window at stale FE (eff5 step
+failed `10000/60000`); harness now drains FE to 0 before each reset —
+assertions unchanged. SELFTEST=1 FAIL + EXIT:1 at the eff5 debit:
+`expected … '9963/60000 FE', got 'Quarry: 9813/60000 FE, …'` (observed
+debit named). F/G/H exact as 0.2.7 (F 8 FE, G 44/660, H T=243 census 92).
+CONTROL FAIL + EXIT:1 hosted. Craft PASS hosted. No screenshots
+(headless; no visual claim).
+
+Coverage: efficiency coefficient + capacity — tested (debit 187, 60000
+readback); unbreaking divisor — tested (9); fortune coefficient — tested
+cost-side (150; stone drop count is fortune-invariant by vanilla rules —
+recorded, no ore-drop leg); silk coefficient + drop — tested (150,
+stone x1); level-0/plain — tested (37, all prior legs); modules/head
+travel — not ported (gap 3 remainder).
+
+### Changelog for 0.2.8
+
+> Enchantment coefficients: /quarryplus enchant sets efficiency,
+> unbreaking, fortune and silk-touch levels on a quarry; break costs and
+> the energy capacity follow upstream's PowerMap formula exactly, and the
+> destroy tool carries the enchantments so silk touch drops the block
+> itself.
+
+## Next slice
+
+Modules — gap 3/4 remainder (pump fluid handling first): a pump module
+lets the quarry drain fluids (`breakBlockFluid` 125 FE, dammed edges with
+frame blocks) instead of skipping them. Assertion: with the module
+installed (gate first how modules are carried at this pin — BE component
+vs command-set, `QuarryModule` inventory upstream), a waterlogged/stone
+cell in the dig area is drained at exactly 125 FE with the fluid edge
+dammed by a frame cell, info fluid readout exact, container unchanged;
+`SELFTEST=1` flip of the fluid debit FAILs EXIT:1. Gate first:
+`block_entity_fluid` capability surface for tank storage, fluid read/write
+routes in tick, and how the module presence is represented without the
+upstream module inventory.
+
+## Pump module (2026-12-16, version 0.2.9)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,verification-before-completion; BeautifulRust/rust-best-practices
+
+Gate first (`ports/_shared/evidence/quarryplus/repin-7ec3f5b/gate-pumpmodule.txt`,
+written before any edit; upstream re-cloned at v21.1.165 and deleted after the
+findings). Class + tier unchanged: `content` / `machines`. Recut verdict: the
+manifest already named the campaign pin `7ec3f5b…`, so no recut happened and the
+pre-slice bytes were the 0.2.8 package `51182 B`
+`9a14391c5f95af31f022bd03f77eaa5cba8caac52c0a722f666e993183560a91`, whose hosted
+proof (run 49555001412: ladder + e2e + SELFTEST + control + craft + package all
+green) was adopted as the resume baseline.
+
+Upstream: `shouldRemoveFluid()` = the PUMP module in the module inventory
+(`QuarryEntity.java:686-688`); `breakBlock()` enters REMOVE_FLUID on a fluid
+target (`:404-411`); `removeFluid()` (`:495-518`) drains the connected chain
+(`Area.getChainBlocks`, N/S/W/E/UP, XZ-bounded, `Area.java:92-115`), charges
+`breakBlockFluid` (125, `PowerMap.java:121-133`) per chain cell, then for every
+frame edge of every drained cell holding fluid charges one more 125 and damms
+it with the frame's damming state; `removeFluidAt` (`:715-731`) stores one
+bucket per source fluid. `useEnergy(..., force=true)` may drive energy negative
+(`PowerEntity.java:109-121`).
+
+### Landed subset and recorded deviations
+
+- `/quarryplus pump <enabled> <pos>` (op 2) sets the BE's `pump` int. Upstream
+  keeps a module item in a module inventory; this port has neither an item
+  module inventory nor component transfer, so the command is the port-native
+  representation (the 0.2.8 enchantment pattern).
+- Pump action: pure `pump_chain` (flood fill, no DOWN, XZ bounded, y <= level
+  top, capped at `MAX_PUMP_CHAIN` 1024), pure `pump_edges` (upstream
+  `getEdgeForPos`/`isEdge`), `PumpPlan::cost` = 125 per drained or dammed cell,
+  and `pump()` charging all-or-nothing. Deviations: upstream force-charges into
+  negative FE, this port waits; upstream drains the whole chain in one action,
+  this port caps one action at 1024 cells.
+- World writes: chain cells to air, fluid edges to
+  `quarryplus:frame[damming=true]`, both `BlockUpdateFlags::CLIENTS`
+  (upstream `UPDATE_CLIENTS`).
+- Tank: one 16-bucket tank registered with `r.block_fluids`, contents in the
+  engine's `fluids` list, source fluids stored one bucket each. Deviations:
+  upstream storage is unbounded and pushes to neighbours; this tank is
+  bounded, has no ejection, and holds one fluid (a second fluid is refused);
+  a `BucketPickup` block (cauldron) is set to air instead of being picked up.
+- `/area` and `/link` now store `frame_bounds_of(area)` beside the dig, so the
+  pump's chain bounds are the current area's frame, not a stale adoption frame
+  (found in the first hosted pump run, fixed, re-proved).
+
+### Pin surfaces per part (no blocked part)
+
+`LevelRef::fluid_state` (generated host :2245), `LevelRef::set_block` (:2484),
+`BlockUpdateFlags::CLIENTS` (`block/types.rs:197`),
+`BlockStates::block_state_id` (`host/block_states.rs:25`, resolves
+`quarryplus:frame[damming=true]`), `LevelRef::dimension_type` (:2156,
+`LevelDimensionType { min_y, height }`), `Registrar::block_fluids`
+(`parts/default_capabilities.rs:43`), `ModFluidTanks`
+(`item/containers.rs:223-232`), `FluidKey::id` (:1667), `FluidState`
+(`world/types.rs:145-180`).
+
+### Evidence (0.2.9, 55,876 B, sha256 `6e4958cdb11359e18e7ef5781fcfbb9eeef518ebfe31fac5407a60e5fa85ebe3`, 46 entries)
+
+TDD red first hosted: run 49792039500 ladder failed on the missing pump API
+(`error[E0425]: cannot find function pump_chain`, `E0422 PumpPlan`,
+`E0609 no field pumped on type runtime::Mining`, `E0433 Tank`) while the e2e
+job stayed green on unchanged behaviour. (Run 49790096484 was a fmt-only red
+and is not the recorded red.)
+
+Green on the final bytes, hosted run **49804527786** (`test/github-actions-quarryplus`
+head `c5ddc80`, GH backend; the route printed `ROUTE_DECISION backend=github`
+after the Circle dispatch attempt answered HTTP 401 with the suspended token):
+- ladder: `fmt EXIT:0`, `cargo test` -> **49 passed** (41 baseline + 6 pump
+  runtime tests + 2 tank/info glue tests), `clippy EXIT:0`.
+- package: `cargo horizon-mod build` x2 byte-identical, `CHECK_EXIT:0`,
+  `FITS_EXIT:0`; `quarryplus 0.2.9 (native-mod, format
+  native-1/7ec3f5b…/e59da90…, for 26.3)`, `55876 bytes, SHA-256 6e4958cd…`.
+- in-game default **PASS + EXIT:0**, Phase J exact:
+  `info(80,100,0): Quarry: 625/10000 FE, mined 0 of 1, done, inventory empty,
+  pump 2 cells, tank 2000 mB minecraft:water` (1000 - 3 charged cells x 125 =
+  625; the edge cell is both a chain cell and an edge, so it is charged twice
+  and removed once, as upstream does), and
+  `dig 80,99,0 -> minecraft:air; edge 81,99,0 -> quarryplus:frame; outside
+  82,99,0 -> minecraft:stone; items 0`.
+- inverted `SELFTEST=1` **FAIL + EXIT:1**: `FAIL: expected /quarryplus info
+  to say 'pump 1 cells', got 'Quarry: 625/10000 FE, mined 0 of 1, done,
+  inventory empty, pump 2 cells, tank 2000 mB minecraft:water'`.
+- control game **FAIL + EXIT:1** (`Unknown block type 'quarryplus:quarry'`).
+- craft probe **PASS + EXIT:0**: both recipes craft exact on the same bytes.
+- no screenshot leg (headless); no visual claim.
+
+### Coverage
+
+| Family | Verdict |
+|---|---|
+| pump module flag + command | tested (Phase J: `/quarryplus pump 1` gates the action) |
+| fluid chain drain | tested (unit BFS bounds/no-DOWN/cap + Phase J 2-cell chain) |
+| frame-edge damming | tested (Phase J `81,99,0` -> `quarryplus:frame`) |
+| 125 FE per drained/dammed cell | tested (Phase J 1000 -> 625 for 3 cells) |
+| tank storage | tested (unit tank clamp/one-fluid + Phase J 2000 mB) |
+| tank ejection to neighbours | not ported (bounded tank, no push; no ctl route to drive it) |
+| BucketPickup (cauldron) handling | not ported (set to air; upstream picks up with a bucket) |
+| module item inventory | not ported (command-set flag is the deviation) |
+| other modules (bedrock, filter, repeat-tick, exp) | not ported (gap 3 remainder) |
+
+### Changelog for 0.2.9
+
+Pump module: /quarryplus pump installs the pump module on a quarry; a fluid
+target is then drained with its connected chain at 125 FE per cell, fluid frame
+edges are dammed with quarryplus:frame, and source fluids are kept in a
+16-bucket tank the block now exposes. Without enough FE the quarry waits
+instead of force-charging negative. Command-set areas now refresh their frame
+bounds so the pump uses the current area's frame.
+
+## Next slice
+
+Bedrock module - gap 3 remainder (the next module after pump): upstream's
+bedrock module lets the quarry break unbreakable blocks; `getBreakEnergy`'s
+unbreakable branch costs `200 * breakBlockBase * (efficiency + 1)` FE
+(`PowerMap.java:108-119`), and `shouldRemoveBedrock()` gates it
+(`QuarryEntity.java`). Fits the machines tier: the pump's command-set module
+flag and all-or-nothing FE pattern carry over unchanged. Assertion: a bedrock
+cell in a one-block dig with `/quarryplus module bedrock` on is mined for
+exactly the formula's FE (read back via `/quarryplus info`), while the same
+cell without the module stays bedrock and keeps the FE, with a `SELFTEST=1`
+flip of the debit failing `EXIT:1`. Gate first: whether the pin's
+`destroy_block`/`machine_breaking` route accepts an unbreakable state, or
+whether the module must write air itself after charging.
+
+## Bedrock module (2026-12-16, version 0.2.10)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,verification-before-completion; BeautifulRust/rust-best-practices
+
+Gate first (`ports/_shared/evidence/quarryplus/repin-7ec3f5b/gate-bedrockmodule.txt`,
+verdict recorded in the brief before the first edit; upstream re-cloned at v21.1.165 and
+deleted after the findings). Class + tier unchanged: `content` / `machines`. Recut verdict:
+the manifest already named the campaign pin `7ec3f5b…`; the pre-slice bytes were the 0.2.9
+package 55,876 B `6e4958cd…`.
+
+Upstream: `shouldRemoveBedrock()` = the BEDROCK module in the module inventory
+(`QuarryEntity.java:694-696`); `breakBlockModuleOverride` (`:655-680`) fires only for
+`state.is(Blocks.BEDROCK)` with `hardness < 0`, skips bedrock outside the five layers above
+`getMinBuildHeight()` (and in the Nether outside `122 < y < 127` with the default
+`removeBedrockOnNetherTop=false`), charges the `getBreakEnergy` unbreakable branch
+`200 × breakBlockBase × (efficiency + 1)` (`PowerMap.java:107-119`, `breakBlockBase` 25),
+then `useEnergy(..., force=true)` and `level.setBlock(target, air, UPDATE_ALL)` itself:
+never the destroy path, so no drops and no tool.
+
+### Landed subset and recorded deviations
+
+- `/quarryplus bedrock <enabled> <pos>` (op 2) sets the BE's `bedrock` int, the pump
+  command's pattern. Upstream keeps a module item in a module inventory; the port has no
+  module inventory or component transfer, so the command is the port-native
+  representation (recorded deviation, same as 0.2.9's pump).
+- Pure rules: `bedrock_cost(efficiency)` = `200 × 25 × (max(0, eff) + 1)` saturating;
+  `bedrock_removable(y, min_y, dimension_id)` (the bottom five layers; the Nether default
+  top window); `remove_bedrock(machine, area, cost)` charges all-or-nothing, advances the
+  cursor and counts the cell as mined.
+- Tick: a bedrock target with the module on and inside the window is charged and set to
+  `minecraft:air` with `BlockUpdateFlags::NEIGHBORS | CLIENTS`. Without the module, or
+  outside the window, the generic unbreakable skip runs and the FE is kept. Insufficient FE
+  waits instead of force-charging negative (upstream `useEnergy(force=true)`; the pump's
+  recorded deviation).
+- Not ported: the `remove_bedrock_module` item and its install recipe, the
+  `removeBedrockOnNetherTop` config option (the default false rule is ported), and the
+  `AdvQuarryEntity` override.
+
+### Pin surfaces per part (no blocked part)
+
+`LevelRef::dimension_type` → `LevelDimensionType { id, min_y, height }`,
+`LevelRef::set_block`, `BlockUpdateFlags::{NEIGHBORS, CLIENTS}`,
+`BlockStates::block_state_id`, `BlockStates::destroy_speed` (the plain path's read),
+`BlockEntityRef::data` / `::replace_data` (the command).
+
+### Evidence (0.2.10, 57,268 B, sha256 `c3280efa88a4202ef4669423193454436bcb7a5d8fb52d35a3f4799314764def`, 46 entries)
+
+TDD red first hosted: run **49888906072** ladder `unit.log EXIT:101` with 15 `E0425`
+errors (`bedrock_cost`, `bedrock_removable`, `remove_bedrock`, `bedrock_enabled` not
+found) while the e2e job stayed green on unchanged behaviour. (Run 49886357567 was a
+fmt-only red and is not the recorded red.)
+
+Green on the final bytes, hosted run **49904089480** (`test/github-actions-quarryplus`,
+GH backend; `ROUTE_DECISION backend=github kind=full`, queue order GitHub first, no
+Circle attempt):
+- ladder: `fmt EXIT:0`, `cargo test` → **53 passed** (49 baseline + 3 bedrock runtime
+  tests + 1 glue test), `clippy EXIT:0`.
+- in-game default **PASS + EXIT:0**, Phase K exact: no module `40,-61,20 -> minecraft:bedrock`
+  (info `6000/10000 FE`, `mined 0 of 1`, FE kept); module on `-> minecraft:air`
+  (`1000/10000 FE`, `mined 1 of 1`, 5000 FE spent); outside the window
+  `44,-55,20 -> minecraft:bedrock` (FE kept).
+- inverted `SELFTEST=1` **FAIL + EXIT:1** at K:
+  `FAIL: expected /quarryplus info to say '5000/10000 FE', got 'Quarry: 1000/10000 FE, mined 1 of 1, done, inventory empty'`.
+- One named intermediate run **49892280914** failed the e2e (ladder green) at K2:
+  `expected '1000/10000 FE', got '6000/10000 FE, mined 1 of 1'` - K1's buffered 6000 FE
+  and K2's redundant re-feed overwrote the debit during the reset window; the harness now
+  drains to 0 before the reset (Phase I's pattern), assertions unchanged.
+
+Package: build ×2 byte-identical (`cmp` clean) at the port root; `check`
+`CHECK_EXIT:0`, `fits` `FITS_EXIT:0`, `verify-sdk-package.py` 1/1.
+
+### Coverage
+
+| Family | Verdict |
+|---|---|
+| bedrock module flag + command | tested (Phase K `/quarryplus bedrock 1`) |
+| unbreakable cost formula | tested (unit levels 0/1/5/clamped; Phase K 6000 → 1000) |
+| bottom-window rule | tested (unit edges; Phase K inside vs outside) |
+| Nether top window | unit only (no Nether leg; recorded) |
+| no-module skip | tested (Phase K differential, FE kept) |
+| module item + install recipe | not ported (the command flag is the deviation) |
+| config `removeBedrockOnNetherTop` | not carried (the default false rule is ported) |
+| drops from bedrock | none upstream (air write); Phase K inventory empty |
+
+### Changelog for 0.2.10
+
+> Bedrock module: /quarryplus bedrock installs the bedrock module on a quarry;
+> bedrock within the five layers above the world bottom is charged upstream's
+> unbreakable formula (200 × 25 × (efficiency + 1) FE) and set to air, while the
+> module off or the bedrock outside the window leaves it and keeps the FE.
+
+Visual: headless (the e2e harness launches the game with --headless and takes no frames; the only offscreen leg, the craft probe, asserts slots not pixels), no frames, no visual claim
+CI: backend=github (ROUTE_DECISION backend=github kind=full); single backend: no other backend tried
+
+## Next slice
+
+Repeat-tick module - gap 3 remainder, the next module after bedrock (the 0.2.9
+coverage row "other modules (bedrock, filter, repeat-tick, exp) | not ported (gap 3
+remainder)"; bedrock is now tested). Upstream `repeatCount()` =
+`RepeatTickModuleItem.stackSize() + 1` (`QuarryEntity.java:706-709`) and the break action
+loops that many times per action (`:118`). Fits the machines tier: the pump/bedrock
+command-set module flag carries over unchanged. Assertion: a quarry with
+`/quarryplus repeat 1 <pos>` over two stone cells reads `mined 2` after the wait budget
+that mines only 1 without the module, with the FE debited 2×37 and a `SELFTEST=1` flip of
+the mined count failing `EXIT:1`. Gate first: exactly what the module's stack size means
+at this pin (the port has no module item inventory), whether the repeated action re-reads
+the cursor safely inside the per-tick examined budget, and whether a repeat can overrun a
+finished area.
