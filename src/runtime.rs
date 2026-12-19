@@ -367,6 +367,33 @@ impl Facing {
         }
     }
 
+    /// The serialized property value this facing is stored as
+    /// (`facing=north`), the inverse of [`Facing::from_name`].
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::North => "north",
+            Self::South => "south",
+            Self::East => "east",
+            Self::West => "west",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+
+    /// The unit offset to the neighbour this facing names, as the game's
+    /// `Direction.normal()`: north is -Z, south +Z, west -X, east +X, down -Y,
+    /// up +Y.
+    pub const fn offset(self) -> Pos {
+        match self {
+            Self::North => [0, 0, -1],
+            Self::South => [0, 0, 1],
+            Self::East => [1, 0, 0],
+            Self::West => [-1, 0, 0],
+            Self::Up => [0, 1, 0],
+            Self::Down => [0, -1, 0],
+        }
+    }
+
     /// The neighbour offsets upstream checks at placement, in upstream's
     /// order: opposite, counter-clockwise, clockwise
     /// (`QuarryBlock.setPlacedBy`). `None` for the vertical facings.
@@ -378,6 +405,23 @@ impl Facing {
             Self::West => [[1, 0, 0], [0, 0, -1], [0, 0, 1]],
             Self::Up | Self::Down => return None,
         })
+    }
+}
+
+/// The facing a block takes when a placer places it: upstream
+/// `QuarryBlock.getStateForPlacement` sets `facing` to the placer's horizontal
+/// direction (`Direction.fromYRot(yaw)`) reversed, so the quarry faces the
+/// player; a placer without a direction (a dispenser's context, yaw 0) reads
+/// north. Horizontal only: no yaw yields a vertical facing.
+pub fn placement_facing(yaw: f32) -> Facing {
+    // `Direction.fromYRot` is [south, west, north, east][floor(yaw/90 + 0.5) & 3];
+    // the quarry takes its opposite.
+    let index = (yaw / 90.0 + 0.5).floor() as i64 & 3;
+    match index {
+        0 => Facing::North,
+        1 => Facing::East,
+        2 => Facing::South,
+        _ => Facing::West,
     }
 }
 
@@ -493,6 +537,15 @@ pub fn capacity_for(efficiency: i32) -> i32 {
     MAX_ENERGY.saturating_mul(efficiency.max(0).saturating_add(1))
 }
 
+/// The energy a restored quarry resumes with: the carried amount clamped to
+/// the buffer its enchantment levels allow, and never negative. Upstream's
+/// capacity is `maxEnergy * (1 + efficiency)`
+/// (`QuarryEntity.updateMaxEnergyWithEnchantment`), and a carried save cannot
+/// put the machine outside the range a running one keeps.
+pub fn restored_energy(carried: i32, efficiency: i32) -> i32 {
+    carried.clamp(0, capacity_for(efficiency))
+}
+
 /// Upstream `PowerMap.Default.QUARRY.breakBlockFluid`: FE per fluid block the
 /// pump removes (or dams at a frame edge).
 pub const PUMP_FLUID_COST: i32 = 125;
@@ -509,8 +562,35 @@ pub struct PumpPlan {
 }
 
 impl PumpPlan {
+    /// Build a plan from the chain a pump action drains and the fluid frame
+    /// edges found around it: each edge outside the chain, once.
+    ///
+    /// Upstream drains the chain cell by cell and checks that cell's edges
+    /// right after, charging an edge only while it still carries fluid
+    /// (`QuarryEntity.removeFluid`). Its `Area.getChainBlocks` returns a
+    /// `HashSet`, so an edge that is itself a chain cell is charged once or
+    /// twice depending on hash order; the port adopts the deterministic
+    /// meaning instead - the chain drains first, so an edge it drains is
+    /// never charged or written again. This assumes a chain cell's removal
+    /// clears its fluid state, which holds for every `removeFluidAt` branch
+    /// at this pin (a replacement to air, or a bucket pickup that
+    /// un-waterlogs the block).
+    pub fn new(chain: Vec<Pos>, edge_candidates: Vec<Pos>) -> Self {
+        let drained: std::collections::HashSet<Pos> = chain.iter().copied().collect();
+        let mut seen: std::collections::HashSet<Pos> = std::collections::HashSet::new();
+        let mut edges: Vec<Pos> = Vec::new();
+        for edge in edge_candidates {
+            if !drained.contains(&edge) && seen.insert(edge) {
+                edges.push(edge);
+            }
+        }
+        Self { chain, edges }
+    }
+
     /// The FE the action costs: [`PUMP_FLUID_COST`] per drained or dammed
-    /// cell, or `None` when the count cannot be a cost.
+    /// cell, or `None` when the count cannot be a cost. `edges` is the
+    /// normalised edge set from [`PumpPlan::new`], so a chain cell is never
+    /// counted twice.
     pub fn cost(&self) -> Option<i32> {
         let cells = self.chain.len().checked_add(self.edges.len())?;
         i32::try_from(cells).ok()?.checked_mul(PUMP_FLUID_COST)
@@ -584,6 +664,46 @@ pub fn pump_edges(frame: &Area, pos: Pos) -> Vec<Pos> {
     .collect()
 }
 
+/// The value of one property in a serialized block state
+/// (`minecraft:oak_slab[waterlogged=true,type=bottom]`), or `None` when the
+/// state carries no such property. The name is matched exactly, so `facing`
+/// never matches `horizontal_facing`.
+pub fn state_property<'a>(state: &'a str, name: &str) -> Option<&'a str> {
+    let properties = state.split_once('[')?.1.strip_suffix(']')?;
+    properties.split(',').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then_some(value)
+    })
+}
+
+/// What the pump does to one fluid-bearing cell (upstream `removeFluidAt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FluidRemoval {
+    /// A liquid block: store one bucket of its source fluid, then write the
+    /// replacement state (air in the chain, the damming frame at an edge).
+    Liquid,
+    /// A `BucketPickup` block (a waterlogged one): pick the fluid up with a
+    /// bucket; the block stays, un-waterlogged, and no replacement is written.
+    Bucket,
+    /// Any other fluid-bearing block: write the replacement state.
+    Other,
+}
+
+/// Classify a fluid-bearing cell from what the port can read of it: a state
+/// carrying a `waterlogged` property is a `BucketPickup` (upstream branches on
+/// the block class, and a `SimpleWaterloggedBlock` stays one when dry - its
+/// pickup then answers nothing and writes nothing), a source fluid elsewhere is
+/// a liquid, and anything else only takes the replacement state.
+pub fn fluid_removal(state: &str, source: bool) -> FluidRemoval {
+    if state_property(state, "waterlogged").is_some() {
+        FluidRemoval::Bucket
+    } else if source {
+        FluidRemoval::Liquid
+    } else {
+        FluidRemoval::Other
+    }
+}
+
 /// A mod fluid tank's saved contents: one fluid and its amount in millibuckets
 /// (the engine's `fluids` list entry).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -612,6 +732,74 @@ pub fn fill_tank(tank: &mut Tank, fluid: &str, amount: i32, capacity: i32) -> i3
     accepted
 }
 
+/// Take up to `amount` millibuckets out of `tank`, answering what left. A tank
+/// never gives more than it holds, and an emptied tank forgets its fluid so
+/// another one can fill it.
+pub fn drain_tank(tank: &mut Tank, amount: i32) -> i32 {
+    let taken = amount.clamp(0, tank.amount.max(0));
+    tank.amount -= taken;
+    if tank.amount == 0 {
+        tank.fluid = None;
+    }
+    taken
+}
+
+// ---- the storage push-out (upstream `MachineStorage.passItems`) ----
+
+/// Upstream `MachineStorage.MAX_TRANSFER`: the most successful pushes one
+/// tick intends to make. Upstream's check is `if (count++ > MAX_TRANSFER)`,
+/// which applies a sixth transfer before it breaks; the port applies the
+/// constant's stated cap of four (the off-by-one is recorded in notes.md).
+pub const MAX_TRANSFER: usize = 4;
+
+/// The neighbours upstream tries, in its order
+/// (`MachineStorage.passItems`: `{SOUTH, WEST, NORTH, EAST, DOWN, UP}`).
+pub const PUSH_FACES: [Facing; 6] = [
+    Facing::South,
+    Facing::West,
+    Facing::North,
+    Facing::East,
+    Facing::Down,
+    Facing::Up,
+];
+
+/// One tick's push budget: every successful transfer spends one, and the
+/// fourth spends the budget (upstream's `count` against `MAX_TRANSFER`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Transfers {
+    done: usize,
+}
+
+impl Transfers {
+    /// A fresh budget.
+    pub const fn new() -> Self {
+        Self { done: 0 }
+    }
+
+    /// Records one successful push (the caller checks [`Transfers::open`]).
+    pub fn record(&mut self) {
+        self.done += 1;
+    }
+
+    /// The pushes recorded so far.
+    pub const fn done(&self) -> usize {
+        self.done
+    }
+
+    /// Whether the budget still has room for another push.
+    pub const fn open(&self) -> bool {
+        self.done < MAX_TRANSFER
+    }
+}
+
+/// Upstream `MachineStorage.cantBeStorage`, for the blocks it names by id:
+/// the quarry's frame and the creative generator are never push targets.
+/// Air is skipped by the caller's `isAir`; an unreadable neighbour is
+/// skipped too.
+pub fn push_skips(block: Option<&str>, frame: &str, generator: &str) -> bool {
+    block.is_none_or(|id| id == frame || id == generator)
+}
+
 /// The saved progress of one quarry: its FE buffer, its position in the dig
 /// order, the ticks spent on the current block, and the counters the readout
 /// prints. The area itself is kept by the caller (it is a placement fact).
@@ -626,6 +814,10 @@ pub struct Mining {
     /// Fluid cells the pump has drained (0 while no pump module is installed).
     pub pumped: u32,
     pub finished: bool,
+    /// Left upstream's `WAITING` state (the buffer passed 0.5 % of the
+    /// capacity at least once): the block's `working` property mirrors
+    /// `started && !finished`, as `QuarryState.isWorking` does.
+    pub started: bool,
 }
 
 /// What one mining tick did.
@@ -641,6 +833,30 @@ pub enum Tick {
     NoEnergy,
     /// Every target has been visited.
     Done,
+}
+
+/// Upstream `QuarryEntity.waiting()`'s start threshold: the buffer must exceed
+/// `getMaxEnergy() / 200` (0.5 % of the capacity) before `WAITING` ends.
+pub fn start_threshold(capacity: i32) -> i32 {
+    capacity.max(0) / 200
+}
+
+/// Whether the quarry's block state should read `working`: upstream
+/// `QuarryState.isWorking` - the machine has left `WAITING` and the area is not
+/// finished. An active dig keeps working while it waits for FE, because
+/// `serverTick` returns before changing the state when `hasEnoughEnergy` is
+/// false; `FINISHED` (and the placement `WAITING`) are the non-working states.
+pub fn working_state(machine: &Mining) -> bool {
+    machine.started && !machine.finished
+}
+
+/// Leave upstream's `WAITING` state once the buffer passes [`start_threshold`]
+/// (`QuarryEntity.waiting`); the flag is kept for the rest of the dig and
+/// saved with it.
+pub fn mark_started(machine: &mut Mining, capacity: i32) {
+    if !machine.finished && machine.energy > start_threshold(capacity) {
+        machine.started = true;
+    }
 }
 
 /// One tick: advance a target by one tick of progress, spend the FE and
@@ -750,6 +966,164 @@ pub fn remove_bedrock(machine: &mut Mining, area: &Area, cost: i32) -> Option<i3
     Some(cost)
 }
 
+/// The largest stack a module item can have (vanilla's 64): the repeat command
+/// clamps to it, so one tick runs at most 65 actions.
+pub const MAX_REPEAT_STACK: i32 = 64;
+
+/// Upstream `QuarryEntity.repeatCount()`:
+/// `RepeatTickModuleItem.stackSize() + 1` state-machine actions per tick. No
+/// module (stack 0) is the plain single action.
+pub fn repeat_count(stack_size: i32) -> i32 {
+    stack_size.clamp(0, MAX_REPEAT_STACK).saturating_add(1)
+}
+
+/// The repeat-tick module's action budget for one tick, spent one per
+/// productive action (break, pump, bedrock removal) and never past the dig's
+/// end: upstream loops its whole state machine `repeatCount()` times, and
+/// `Area::target` is `None` once the cursor passes `area.len()`, so a repeat
+/// cannot overrun a finished area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Repeats {
+    left: i32,
+}
+
+impl Repeats {
+    /// The extra actions after the first one: `repeatCount - 1` (0 is the
+    /// plain one-action tick).
+    pub fn new(stack_size: i32) -> Self {
+        Self {
+            left: repeat_count(stack_size) - 1,
+        }
+    }
+
+    /// Take one action when the budget allows and `area` still has a target at
+    /// `cursor`; `false` ends the tick's repeat loop.
+    pub fn take(&mut self, area: &Area, cursor: usize) -> bool {
+        if self.left <= 0 || area.target(cursor).is_none() {
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
+/// The filter module's item list: drops whose item id is listed are voided
+/// after the break (upstream `FilterModuleItem`'s item-key set, converted by
+/// `ItemConverter.ToEmptyConverter`). Upstream's module item holds the list in
+/// a component and installs it through the module inventory; this port has
+/// neither, so `/quarryplus filter` writes it into the block entity's saved
+/// compound - recorded deviation.
+pub const MAX_FILTER_ITEMS: usize = 18;
+
+/// One filter module's state: at most [`MAX_FILTER_ITEMS`] distinct item ids,
+/// in insertion order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    ids: Vec<String>,
+}
+
+impl Filter {
+    /// A filter from item ids: duplicates collapse and entries past the cap
+    /// are dropped.
+    pub fn new<I, S>(ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut filter = Self::default();
+        for id in ids {
+            let id = id.into();
+            filter.push(&id);
+        }
+        filter
+    }
+
+    /// Add `id` when it is absent and there is room; `false` when refused.
+    fn push(&mut self, id: &str) -> bool {
+        if self.contains(id) || self.ids.len() >= MAX_FILTER_ITEMS {
+            return false;
+        }
+        self.ids.push(id.to_owned());
+        true
+    }
+
+    /// The ids the filter holds, in insertion order.
+    pub fn ids(&self) -> &[String] {
+        &self.ids
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids.iter().any(|held| held == id)
+    }
+
+    /// Upstream's GUI adds an item to the set and refuses a duplicate. The
+    /// command surface toggles instead: add when absent (unless the filter is
+    /// full), remove when present. Returns whether `id` is held afterwards.
+    pub fn toggle(&mut self, id: &str) -> bool {
+        if let Some(index) = self.ids.iter().position(|held| held == id) {
+            self.ids.remove(index);
+            return false;
+        }
+        self.push(id);
+        self.contains(id)
+    }
+
+    /// Whether a drop with this item id is kept: upstream's
+    /// `ToEmptyConverter` voids exactly the listed items.
+    pub fn keeps(&self, id: &str) -> bool {
+        !self.contains(id)
+    }
+}
+
+/// One experience orb as the sweep counts it: the SDK `ExperienceOrb`'s value
+/// and count (a merged orb holds `count` orbs each worth `value`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Orb {
+    pub value: i32,
+    pub count: u32,
+}
+
+/// Whether a target is one of upstream's orb-sweep positions: `QuarryEntity`
+/// sweeps experience only when `x % 3 == 0 && z % 3 == 0`.
+pub fn sweep_position(pos: Pos) -> bool {
+    pos[0].rem_euclid(3) == 0 && pos[2].rem_euclid(3) == 0
+}
+
+/// Whether the gather-drops branch runs at a target: upstream's
+/// `hasEnoughEnergy` gate (`enabled && energy > 0`; the port has no redstone
+/// control, so enabled is always true) sits before the state machine, and the
+/// branch itself checks the x/z multiples of 3.
+pub fn sweeps(energy: i32, pos: Pos) -> bool {
+    energy > 0 && sweep_position(pos)
+}
+
+/// The points one orb is worth: `value` once per merged orb (`count`), which
+/// is what picking it up gives. Upstream sums `getValue()` only.
+pub fn orb_points(orb: Orb) -> i64 {
+    i64::from(orb.value) * i64::from(orb.count)
+}
+
+/// The points a sweep collects: every orb's worth, summed.
+pub fn sweep_points(orbs: &[Orb]) -> i64 {
+    orbs.iter().copied().map(orb_points).sum()
+}
+
+/// Add swept points to a quarry's stored experience: saturating at
+/// `i32::MAX`, never negative.
+pub fn add_exp(stored: i32, points: i64) -> i32 {
+    i64::from(stored)
+        .saturating_add(points)
+        .clamp(0, i64::from(i32::MAX)) as i32
+}
+
 /// One item stack as the drop plan counts it (no components: the support
 /// copies the original `ItemStack` into an empty slot and only merges equal
 /// ids, damage and components).
@@ -807,6 +1181,97 @@ pub fn drop_plan(slots: &[Option<Stack>], drop: &Stack, max_stack: u32) -> Vec<(
         }
     }
     plan
+}
+
+/// Whether the whole drop fits the slots: the drop plan places every item, so
+/// a sweep may store it and then remove its source. A partial plan means a full
+/// inventory; the source stays in the world instead of losing the overflow
+/// (upstream's `MachineStorage` is unbounded - recorded deviation).
+pub fn stores_whole(slots: &[Option<Stack>], drop: &Stack, max_stack: u32) -> bool {
+    drop.count > 0
+        && drop_plan(slots, drop, max_stack)
+            .iter()
+            .map(|&(_, amount)| amount)
+            .sum::<u32>()
+            == drop.count
+}
+
+/// One stack a chest-minecart sweep would move, with the item's own stack
+/// limit (the limit is per item, so a cart of mixed items cannot share one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepDrop {
+    pub stack: Stack,
+    pub max_stack: u32,
+}
+
+/// Whether the chest-minecart sweep runs at a target: upstream's gather-drops
+/// branch (x/z multiples of 3, while the quarry has FE) and the
+/// `removeMinecartWithChest` config it checks (`shouldRemoveMinecarts`, default
+/// true; this port has no config file, so `/quarryplus minecart` sets the flag).
+pub fn removes_minecarts(energy: i32, pos: Pos, enabled: bool) -> bool {
+    enabled && sweeps(energy, pos)
+}
+
+/// The slots after storing one cart's whole contents, or `None` when any stack
+/// does not fit whole: a cart moves wholly or stays wholly. Upstream's storage
+/// is unbounded, so it always stores and kills; these nine slots are not, and
+/// leaving the cart keeps its contents instead of losing the overflow
+/// (recorded deviation, the item-entity sweep's rule). Stacks the filter voids
+/// are not passed here: they take no room.
+pub fn minecart_plan(slots: &[Option<Stack>], drops: &[SweepDrop]) -> Option<Vec<Option<Stack>>> {
+    let mut current = slots.to_vec();
+    for drop in drops {
+        if !stores_whole(&current, &drop.stack, drop.max_stack) {
+            return None;
+        }
+        for (slot, amount) in drop_plan(&current, &drop.stack, drop.max_stack) {
+            let Some(entry) = current.get_mut(slot) else {
+                continue;
+            };
+            match entry {
+                Some(existing) => existing.count = existing.count.saturating_add(amount),
+                None => {
+                    *entry = Some(Stack {
+                        count: amount,
+                        ..drop.stack.clone()
+                    });
+                }
+            }
+        }
+    }
+    Some(current)
+}
+
+// ---- the quarry's own menu screen (upstream's GeneralScreenHandler) ----
+
+/// The screen panel's width: upstream `ModuleScreen` draws
+/// `textures/gui/quarry_module.png`, a vanilla-shaped container panel 176
+/// wide.
+pub const SCREEN_WIDTH: f32 = 176.0;
+/// The panel's height: the player inventory at y 84 (three rows 18 apart)
+/// and the hotbar 58 below it, as every 166-tall container screen.
+pub const SCREEN_HEIGHT: f32 = 166.0;
+/// The player inventory's left column and first row on the screen
+/// (upstream `ModuleContainer`: `8 + v * 18`, `84 + h * 18`).
+pub const SCREEN_INVENTORY_X: f32 = 8.0;
+pub const SCREEN_INVENTORY_Y: f32 = 84.0;
+/// The machine slots' grid width: upstream `ModuleContainer` lays slot `i`
+/// at `44 + (i % 5) * 18, 27 + (i / 5) * 18`.
+pub const SCREEN_SLOT_COLUMNS: usize = 5;
+/// The machine slots the screen places (this port's nine-slot container).
+pub const SCREEN_SLOTS: usize = 9;
+
+/// Where the quarry's own screen shows machine slot `index`, or `None` past
+/// the nine slots: upstream `ModuleContainer`'s slot grid, applied to this
+/// port's nine storage slots.
+pub fn screen_slot(index: usize) -> Option<[f32; 2]> {
+    if index >= SCREEN_SLOTS {
+        return None;
+    }
+    Some([
+        44.0 + (index % SCREEN_SLOT_COLUMNS) as f32 * 18.0,
+        27.0 + (index / SCREEN_SLOT_COLUMNS) as f32 * 18.0,
+    ])
 }
 
 #[cfg(test)]
@@ -931,6 +1396,46 @@ mod tests {
         assert_eq!(Facing::from_name("up"), Some(Facing::Up));
         assert_eq!(Facing::from_name("down"), Some(Facing::Down));
         assert_eq!(Facing::from_name("sideways"), None);
+        for facing in [
+            Facing::North,
+            Facing::South,
+            Facing::East,
+            Facing::West,
+            Facing::Up,
+            Facing::Down,
+        ] {
+            assert_eq!(
+                Facing::from_name(facing.name()),
+                Some(facing),
+                "every facing serializes to a name it parses back"
+            );
+        }
+    }
+
+    #[test]
+    fn a_placed_quarry_faces_the_placer() {
+        // Upstream `QuarryBlock.getStateForPlacement`: the quarry faces the
+        // placer, the opposite of `Direction.fromYRot(yaw)` - looking south
+        // faces north, west east, north south, east west.
+        assert_eq!(placement_facing(0.0), Facing::North);
+        assert_eq!(placement_facing(90.0), Facing::East);
+        assert_eq!(placement_facing(180.0), Facing::South);
+        assert_eq!(placement_facing(270.0), Facing::West);
+        // Quadrants round at vanilla's +45 degree edges and wrap below zero
+        // (`floor(yaw / 90 + 0.5) & 3` over [south, west, north, east]).
+        assert_eq!(placement_facing(44.9), Facing::North);
+        assert_eq!(placement_facing(45.0), Facing::East);
+        assert_eq!(placement_facing(134.9), Facing::East);
+        assert_eq!(placement_facing(135.0), Facing::South);
+        assert_eq!(placement_facing(-90.0), Facing::West);
+        assert_eq!(placement_facing(359.0), Facing::North);
+        // A quarry is always placed flat: no yaw yields a vertical facing.
+        for yaw in [0.0, 90.0, 180.0, 270.0, -450.0, 720.0] {
+            assert!(matches!(
+                placement_facing(yaw),
+                Facing::North | Facing::South | Facing::East | Facing::West
+            ));
+        }
     }
 
     #[test]
@@ -1138,6 +1643,19 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_buffer_is_clamped_to_what_its_enchantments_allow() {
+        // The plain buffer is 10,000 FE; efficiency 5 multiplies it to 60,000
+        // (upstream updateMaxEnergyWithEnchantment), so a carried amount over
+        // either capacity is cut and a negative one reads as none.
+        assert_eq!(restored_energy(5_000, 0), 5_000);
+        assert_eq!(restored_energy(12_000, 0), MAX_ENERGY);
+        assert_eq!(restored_energy(-3, 0), 0);
+        assert_eq!(restored_energy(50_000, 5), 50_000);
+        assert_eq!(restored_energy(70_000, 5), 60_000);
+        assert_eq!(restored_energy(60_001, 5), 60_000);
+    }
+
+    #[test]
     fn capacity_multiplies_by_one_plus_efficiency() {
         assert_eq!(capacity_for(0), 10_000);
         assert_eq!(capacity_for(5), 60_000);
@@ -1220,6 +1738,45 @@ mod tests {
         assert_eq!(machine.cursor, 1);
         assert_eq!(tick(&mut machine, &area, Some(0)), Tick::Done);
         assert_eq!(machine.mined, 1);
+    }
+
+    #[test]
+    fn the_working_flag_follows_upstreams_waiting_threshold() {
+        // Upstream `waiting()`: WAITING -> BREAK_INSIDE_FRAME only when
+        // getEnergy() > getMaxEnergy()/200 (0.5 %), strictly greater.
+        assert_eq!(start_threshold(MAX_ENERGY), 50);
+        assert_eq!(start_threshold(60_000), 300);
+        let mut machine = Mining::default();
+        assert!(
+            !working_state(&machine),
+            "a fresh quarry waits, like upstream's WAITING state"
+        );
+        machine.energy = 50;
+        mark_started(&mut machine, MAX_ENERGY);
+        assert!(
+            !working_state(&machine),
+            "exactly 0.5 % does not leave WAITING"
+        );
+        machine.energy = 51;
+        mark_started(&mut machine, MAX_ENERGY);
+        assert!(working_state(&machine));
+    }
+
+    #[test]
+    fn a_started_quarry_keeps_working_without_energy_until_it_finishes() {
+        let mut machine = Mining {
+            energy: 74,
+            ..Mining::default()
+        };
+        mark_started(&mut machine, MAX_ENERGY);
+        assert!(working_state(&machine));
+        machine.energy = 0;
+        assert!(
+            working_state(&machine),
+            "an active dig waiting for FE stays working upstream"
+        );
+        machine.finished = true;
+        assert!(!working_state(&machine), "FINISHED is not working");
     }
 
     #[test]
@@ -1380,6 +1937,24 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_drained_edge_is_charged_once() {
+        // Upstream drains a chain cell before it checks that cell's edges, so
+        // an edge that is itself a chain cell is never charged again; its
+        // HashSet order can still charge it twice. The plan keeps it out.
+        let plan = PumpPlan::new(vec![[340, 99, 0], [341, 99, 0]], vec![[341, 99, 0]]);
+        assert_eq!(plan.chain, vec![[340, 99, 0], [341, 99, 0]]);
+        assert!(plan.edges.is_empty(), "edges: {:?}", plan.edges);
+        assert_eq!(plan.cost(), Some(250), "2 charged cells");
+    }
+
+    #[test]
+    fn an_edge_outside_the_chain_is_kept_once() {
+        let plan = PumpPlan::new(vec![[0, 0, 0]], vec![[1, 0, 0], [1, 0, 0], [0, 0, 1]]);
+        assert_eq!(plan.edges, vec![[1, 0, 0], [0, 0, 1]], "deduped, in order");
+        assert_eq!(plan.cost(), Some(375), "1 chain + 2 edges");
+    }
+
+    #[test]
     fn pumping_charges_advances_and_counts() {
         let area = Area::new([0, 0, 0], [2, 0, 0]).expect("a valid area");
         let plan = PumpPlan {
@@ -1424,6 +1999,34 @@ mod tests {
         assert_eq!(tank.fluid.as_deref(), Some("minecraft:water"));
         assert_eq!(fill_tank(&mut tank, "minecraft:water", 20000, 16000), 14500);
         assert_eq!(tank.amount, 16000);
+    }
+
+    #[test]
+    fn a_tank_drains_no_more_than_it_holds() {
+        // The cauldron leg: an empty water cauldron takes exactly 1000 mB
+        // (its three thirds), so a 2000 mB tank keeps 1000 mB of water; a
+        // full cauldron takes nothing and the tank is untouched; an emptied
+        // tank forgets its fluid so another one can fill it.
+        let mut tank = Tank {
+            fluid: Some("minecraft:water".to_owned()),
+            amount: 2000,
+        };
+        assert_eq!(drain_tank(&mut tank, 1000), 1000);
+        assert_eq!(
+            tank,
+            Tank {
+                fluid: Some("minecraft:water".to_owned()),
+                amount: 1000,
+            }
+        );
+        assert_eq!(
+            drain_tank(&mut tank, 5000),
+            1000,
+            "never more than it holds"
+        );
+        assert_eq!(tank, Tank::default(), "an emptied tank forgets its fluid");
+        assert_eq!(drain_tank(&mut tank, 1000), 0);
+        assert_eq!(drain_tank(&mut tank, -5), 0, "a negative ask takes nothing");
     }
 
     #[test]
@@ -1495,12 +2098,16 @@ mod tests {
     fn repeats_allow_one_extra_action_per_stack_within_the_area() {
         let area = Area::new([0, 0, 0], [9, 0, 0]).expect("a ten-block area");
         let mut none = Repeats::new(0);
-        assert!(none.take(&area, 0), "the first action always runs");
-        assert!(!none.take(&area, 1), "no module is one action per tick");
+        assert!(!none.take(&area, 0), "no module grants no extra action");
         let mut one = Repeats::new(1);
-        assert!(one.take(&area, 0));
-        assert!(one.take(&area, 1));
-        assert!(!one.take(&area, 2), "a stack of one is two actions");
+        assert!(one.take(&area, 1), "a stack of one is one extra action");
+        assert!(!one.take(&area, 2), "and only one");
+        let mut many = Repeats::new(5);
+        let mut extra = 0;
+        while many.take(&area, 3) {
+            extra += 1;
+        }
+        assert_eq!(extra, 5, "a stack of five is five extra actions");
     }
 
     #[test]
@@ -1512,5 +2119,416 @@ mod tests {
             !repeats.take(&area, area.len()),
             "past the end, even with budget left"
         );
+    }
+
+    #[test]
+    fn a_filter_matches_only_its_listed_items() {
+        let filter = Filter::new(["minecraft:cobblestone", "minecraft:dirt"]);
+        assert!(filter.contains("minecraft:cobblestone"));
+        assert!(filter.contains("minecraft:dirt"));
+        assert!(!filter.contains("minecraft:stone"));
+        assert!(filter.keeps("minecraft:stone"), "an unlisted drop is kept");
+        assert!(
+            !filter.keeps("minecraft:cobblestone"),
+            "a listed drop is voided"
+        );
+        assert_eq!(filter.len(), 2);
+    }
+
+    #[test]
+    fn toggling_an_item_adds_then_removes_it() {
+        let mut filter = Filter::default();
+        assert!(filter.toggle("minecraft:cobblestone"), "first toggle adds");
+        assert!(filter.contains("minecraft:cobblestone"));
+        assert!(
+            !filter.toggle("minecraft:cobblestone"),
+            "second toggle removes"
+        );
+        assert!(filter.is_empty());
+        assert!(filter.toggle("minecraft:dirt"));
+        assert!(filter.toggle("minecraft:cobblestone"));
+        assert_eq!(filter.len(), 2, "one entry per id");
+        assert_eq!(
+            filter.ids().join(","),
+            "minecraft:dirt,minecraft:cobblestone"
+        );
+    }
+
+    #[test]
+    fn the_filter_holds_at_most_the_upstream_gui_rows() {
+        let mut filter = Filter::default();
+        for i in 0..MAX_FILTER_ITEMS {
+            assert!(filter.toggle(&format!("minecraft:test_{i}")), "{i}");
+        }
+        assert_eq!(filter.len(), MAX_FILTER_ITEMS);
+        assert!(
+            !filter.toggle("minecraft:one_too_many"),
+            "an absent id is refused at the cap"
+        );
+        assert_eq!(filter.len(), MAX_FILTER_ITEMS);
+        assert!(
+            !filter.toggle("minecraft:test_0"),
+            "a present id still toggles off at the cap"
+        );
+        assert_eq!(filter.len(), MAX_FILTER_ITEMS - 1);
+    }
+
+    #[test]
+    fn a_filtered_drop_is_voided_and_others_kept() {
+        let mut filter = Filter::default();
+        filter.toggle("minecraft:cobblestone");
+        let drops = [
+            "minecraft:cobblestone",
+            "minecraft:dirt",
+            "minecraft:cobblestone",
+        ];
+        let kept: Vec<&str> = drops.into_iter().filter(|id| filter.keeps(id)).collect();
+        assert_eq!(
+            kept,
+            ["minecraft:dirt"],
+            "the two cobblestone drops are voided"
+        );
+    }
+
+    #[test]
+    fn sweep_positions_are_the_multiples_of_three() {
+        assert!(sweep_position([0, 0, 0]));
+        assert!(sweep_position([102, 99, 0]));
+        assert!(sweep_position([-3, 5, 9]));
+        assert!(!sweep_position([1, 0, 0]));
+        assert!(!sweep_position([0, 0, 2]));
+        assert!(!sweep_position([-1, 0, 0]));
+    }
+
+    #[test]
+    fn the_sweep_needs_energy_and_a_multiple_of_three() {
+        assert!(sweeps(1, [0, 0, 0]));
+        assert!(sweeps(10_000, [102, 99, 0]));
+        assert!(
+            !sweeps(0, [0, 0, 0]),
+            "no FE, no action: upstream returns first"
+        );
+        assert!(!sweeps(-37, [0, 0, 0]));
+        assert!(!sweeps(1000, [1, 0, 0]));
+    }
+
+    #[test]
+    fn a_merged_orb_is_worth_its_value_per_count() {
+        assert_eq!(orb_points(Orb { value: 5, count: 1 }), 5);
+        assert_eq!(orb_points(Orb { value: 3, count: 4 }), 12);
+        assert_eq!(
+            orb_points(Orb {
+                value: -2,
+                count: 3
+            }),
+            -6
+        );
+    }
+
+    #[test]
+    fn a_sweep_adds_up_every_orb() {
+        assert_eq!(sweep_points(&[]), 0);
+        let orbs = [Orb { value: 3, count: 1 }, Orb { value: 1, count: 2 }];
+        assert_eq!(sweep_points(&orbs), 5);
+    }
+
+    #[test]
+    fn stored_experience_saturates_and_never_goes_negative() {
+        assert_eq!(add_exp(0, 5), 5);
+        assert_eq!(add_exp(5, 7), 12);
+        assert_eq!(add_exp(i32::MAX, 5), i32::MAX);
+        assert_eq!(add_exp(5, -10), 0);
+    }
+
+    #[test]
+    fn a_drop_that_fits_is_stored_whole() {
+        let empty = [None, None];
+        assert!(stores_whole(
+            &empty,
+            &Stack::new("minecraft:diamond", 3, 0),
+            64
+        ));
+        // a merge into an existing partial stack plus a fresh slot
+        let slots = [
+            Some(Stack::new("minecraft:diamond", 60, 0)),
+            None,
+            Some(Stack::new("minecraft:dirt", 64, 0)),
+        ];
+        assert!(stores_whole(
+            &slots,
+            &Stack::new("minecraft:diamond", 9, 0),
+            64
+        ));
+    }
+
+    #[test]
+    fn a_drop_a_full_inventory_cannot_hold_is_not_stored_whole() {
+        let full = [
+            Some(Stack::new("minecraft:cobblestone", 64, 0)),
+            Some(Stack::new("minecraft:dirt", 64, 0)),
+        ];
+        assert!(!stores_whole(
+            &full,
+            &Stack::new("minecraft:diamond", 1, 0),
+            64
+        ));
+        // a partial merge is not whole either
+        let partial = [
+            Some(Stack::new("minecraft:diamond", 62, 0)),
+            Some(Stack::new("minecraft:dirt", 64, 0)),
+        ];
+        assert!(!stores_whole(
+            &partial,
+            &Stack::new("minecraft:diamond", 3, 0),
+            64
+        ));
+        assert!(stores_whole(
+            &partial,
+            &Stack::new("minecraft:diamond", 2, 0),
+            64
+        ));
+    }
+
+    #[test]
+    fn an_empty_drop_is_never_stored_whole() {
+        assert!(!stores_whole(
+            &[None],
+            &Stack::new("minecraft:diamond", 0, 0),
+            64
+        ));
+    }
+
+    #[test]
+    fn a_cart_moves_only_when_its_whole_contents_fit() {
+        let diamonds = SweepDrop {
+            stack: Stack::new("minecraft:diamond", 3, 0),
+            max_stack: 64,
+        };
+        // One stack lands in the first empty slot.
+        assert_eq!(
+            minecart_plan(&[None, None], std::slice::from_ref(&diamonds)),
+            Some(vec![Some(Stack::new("minecraft:diamond", 3, 0)), None])
+        );
+        // An empty cart always moves, even with a full inventory.
+        let full = [
+            Some(Stack::new("minecraft:iron_ingot", 64, 0)),
+            Some(Stack::new("minecraft:iron_ingot", 64, 0)),
+        ];
+        assert_eq!(minecart_plan(&full, &[]), Some(full.to_vec()));
+        // A full inventory refuses a cart carrying anything.
+        assert_eq!(minecart_plan(&full, std::slice::from_ref(&diamonds)), None);
+        // Two drops: the second one leaving no room refuses the whole cart.
+        let two = [
+            SweepDrop {
+                stack: Stack::new("minecraft:diamond", 32, 0),
+                max_stack: 64,
+            },
+            SweepDrop {
+                stack: Stack::new("minecraft:emerald", 32, 0),
+                max_stack: 64,
+            },
+        ];
+        assert_eq!(minecart_plan(&[None], &two), None);
+        // ... while two empty slots hold both.
+        assert_eq!(
+            minecart_plan(&[None, None], &two),
+            Some(vec![
+                Some(Stack::new("minecraft:diamond", 32, 0)),
+                Some(Stack::new("minecraft:emerald", 32, 0))
+            ])
+        );
+        // A damaged stack never merges with an undamaged one.
+        let damaged = SweepDrop {
+            stack: Stack::new("minecraft:diamond_sword", 1, 7),
+            max_stack: 1,
+        };
+        assert_eq!(
+            minecart_plan(
+                &[Some(Stack::new("minecraft:diamond_sword", 1, 0))],
+                &[damaged]
+            ),
+            None
+        );
+        // A merge into a partial stack plus a fresh slot fits.
+        assert_eq!(
+            minecart_plan(
+                &[Some(Stack::new("minecraft:diamond", 60, 0)), None],
+                &[SweepDrop {
+                    stack: Stack::new("minecraft:diamond", 9, 0),
+                    max_stack: 64,
+                }]
+            ),
+            Some(vec![
+                Some(Stack::new("minecraft:diamond", 64, 0)),
+                Some(Stack::new("minecraft:diamond", 5, 0))
+            ])
+        );
+    }
+
+    #[test]
+    fn the_minecart_sweep_needs_the_flag_energy_and_a_multiple_of_three() {
+        assert!(removes_minecarts(1, [0, 0, 0], true));
+        assert!(removes_minecarts(10_000, [102, 99, 0], true));
+        assert!(!removes_minecarts(1, [0, 0, 0], false));
+        assert!(!removes_minecarts(0, [0, 0, 0], true));
+        assert!(!removes_minecarts(-37, [0, 0, 0], true));
+        assert!(!removes_minecarts(1000, [1, 0, 0], true));
+        assert!(!removes_minecarts(1000, [0, 0, 2], true));
+    }
+
+    #[test]
+    fn the_screen_places_the_nine_slots_on_upstreams_module_grid() {
+        // Upstream ModuleContainer: x = 44 + (i % 5) * 18, y = 27 + (i / 5) * 18.
+        assert_eq!(screen_slot(0), Some([44.0, 27.0]));
+        assert_eq!(screen_slot(4), Some([116.0, 27.0]));
+        assert_eq!(screen_slot(5), Some([44.0, 45.0]));
+        assert_eq!(screen_slot(8), Some([98.0, 45.0]));
+        assert_eq!(screen_slot(9), None);
+    }
+
+    #[test]
+    fn the_push_budget_stops_after_four_transfers() {
+        // Upstream MachineStorage.MAX_TRANSFER = 4. Its own check is
+        // `if (count++ > MAX_TRANSFER)`, which lets a sixth transfer through;
+        // the port applies the constant's stated cap and records the
+        // off-by-one (notes.md).
+        let mut transfers = Transfers::new();
+        assert_eq!(transfers.done(), 0);
+        assert!(transfers.open());
+        transfers.record();
+        assert!(transfers.open(), "the first push leaves room");
+        transfers.record();
+        assert!(transfers.open(), "the second push leaves room");
+        transfers.record();
+        assert!(transfers.open(), "the third push leaves room");
+        transfers.record();
+        assert!(!transfers.open(), "the fourth push spends the budget");
+        assert_eq!(transfers.done(), MAX_TRANSFER);
+    }
+
+    #[test]
+    fn the_push_faces_follow_upstreams_direction_order() {
+        // MachineStorage.passItems: {SOUTH, WEST, NORTH, EAST, DOWN, UP}.
+        assert_eq!(
+            PUSH_FACES,
+            [
+                Facing::South,
+                Facing::West,
+                Facing::North,
+                Facing::East,
+                Facing::Down,
+                Facing::Up,
+            ]
+        );
+        assert_eq!(Facing::South.offset(), [0, 0, 1]);
+        assert_eq!(Facing::West.offset(), [-1, 0, 0]);
+        assert_eq!(Facing::North.offset(), [0, 0, -1]);
+        assert_eq!(Facing::East.offset(), [1, 0, 0]);
+        assert_eq!(Facing::Down.offset(), [0, -1, 0]);
+        assert_eq!(Facing::Up.offset(), [0, 1, 0]);
+    }
+
+    #[test]
+    fn a_serialized_state_exposes_exactly_its_properties() {
+        // `/setblock`'s own spelling: block, then each property in name order.
+        let slab = "minecraft:oak_slab[waterlogged=true,type=bottom]";
+        assert_eq!(state_property(slab, "waterlogged"), Some("true"));
+        assert_eq!(state_property(slab, "type"), Some("bottom"));
+        assert_eq!(
+            state_property(slab, "facing"),
+            None,
+            "a property the state does not carry is none"
+        );
+        assert_eq!(
+            state_property("minecraft:stone", "waterlogged"),
+            None,
+            "a state with no properties carries none"
+        );
+        assert_eq!(
+            state_property("[waterlogged=false]", "waterlogged"),
+            Some("false")
+        );
+        // The name is matched exactly, never as a suffix of another property.
+        assert_eq!(state_property("[horizontal_facing=east]", "facing"), None);
+        assert_eq!(state_property("[facing=east]", "facing"), Some("east"));
+    }
+
+    #[test]
+    fn a_waterlogged_cell_is_picked_up_and_other_fluids_take_the_replacement() {
+        // Upstream `removeFluidAt`: a BucketPickup (a waterlogged block) is picked
+        // up with a bucket and the block stays; a liquid source stores its fluid
+        // and takes the replacement state; anything else takes the replacement.
+        assert_eq!(
+            fluid_removal("[waterlogged=true]", false),
+            FluidRemoval::Bucket,
+            "a waterlogged block is a BucketPickup whatever its fluid's source flag"
+        );
+        assert_eq!(
+            fluid_removal("[waterlogged=true]", true),
+            FluidRemoval::Bucket
+        );
+        assert_eq!(
+            fluid_removal("[waterlogged=false]", true),
+            FluidRemoval::Bucket,
+            "upstream checks LiquidBlock by class first, and a waterlogged block is never one: \
+             the BucketPickup branch wins even beside a source flag"
+        );
+        assert_eq!(fluid_removal("[level=0]", true), FluidRemoval::Liquid);
+        assert_eq!(
+            fluid_removal("[level=7]", false),
+            FluidRemoval::Other,
+            "a flowing fluid is set to the replacement without storing"
+        );
+        assert_eq!(fluid_removal("", false), FluidRemoval::Other);
+    }
+
+    #[test]
+    fn a_dry_waterlogged_block_is_still_a_bucket_pickup() {
+        // Upstream `removeFluidAt` branches on the block class, not on the
+        // property value: a SimpleWaterloggedBlock is a BucketPickup even once
+        // its water is gone, and `pickupBlock` then answers nothing without
+        // writing any replacement state. The pump's frame-edge pass runs after
+        // the chain already un-waterlogged the cell, so writing the damming
+        // state there would replace a block upstream leaves alone.
+        assert_eq!(
+            fluid_removal("[waterlogged=false]", false),
+            FluidRemoval::Bucket,
+            "a dry waterlogged block is still a BucketPickup"
+        );
+        assert_eq!(
+            fluid_removal("[waterlogged=false,type=bottom]", false),
+            FluidRemoval::Bucket
+        );
+    }
+
+    #[test]
+    fn the_frame_and_the_generator_are_skipped_as_push_targets() {
+        // Upstream MachineStorage.cantBeStorage names the frame and the
+        // generator block; air is skipped by the caller's isAir.
+        assert!(push_skips(
+            Some("quarryplus:frame"),
+            "quarryplus:frame",
+            "quarryplus:creative_generator"
+        ));
+        assert!(push_skips(
+            Some("quarryplus:creative_generator"),
+            "quarryplus:frame",
+            "quarryplus:creative_generator"
+        ));
+        assert!(push_skips(
+            None,
+            "quarryplus:frame",
+            "quarryplus:creative_generator"
+        ));
+        assert!(!push_skips(
+            Some("minecraft:chest"),
+            "quarryplus:frame",
+            "quarryplus:creative_generator"
+        ));
+        assert!(!push_skips(
+            Some("minecraft:hopper"),
+            "quarryplus:frame",
+            "quarryplus:creative_generator"
+        ));
     }
 }

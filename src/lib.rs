@@ -13,39 +13,63 @@
 //! from the `assets/` and `data/` this package carries.
 mod runtime;
 
+use std::sync::OnceLock;
+
 use mod_api::{
-    self, BlockEntityPart, BlockEntityRef, BlockEntityTickEvent, BlockEntityTickReply,
-    BlockEntityTicksEvent, BlockPart, BlockUpdateFlags, Command, CommandArgumentValue,
-    CommandSource, Compound, Dist, Flow, Hooks, HostBlockStates, Identifier, ItemKey, ItemStack,
-    LevelRef, ModContainer, ModEnergyBuffer, ModFluidTanks, RegisterCommandsEvent, Registrar,
-    RegistrationContext, RunModCommandEvent, ServerHost, Tag, Text,
+    self, BlockDropsEvent, BlockEntityPart, BlockEntityRef, BlockEntityTickEvent,
+    BlockEntityTickReply, BlockEntityTicksEvent, BlockPart, BlockState, BlockUpdateFlags, Command,
+    CommandArgumentValue, CommandSource, Compound, Direction, Dist, ENTITY_ITEMS, FLUIDS, Flow,
+    FluidResource, FluidStack, Hand, Hooks, HostBlockStates, HostSide, HostTransaction, Identifier,
+    InteractionResult, ItemKey, ItemPart, ItemResource, ItemStack, LevelHost, LevelRef,
+    MinecartKind, ModContainer, ModEnergyBuffer, ModFluidTanks, OnBlockPlacedByEvent,
+    RegisterCommandsEvent, Registrar, RegistrationContext, RightClickBlockEvent,
+    RunModCommandEvent, STORAGE, Screen, ScreenEvent, ServerHost, Tag, Text,
 };
 
 use runtime::{
-    Area, DEFAULT_DEPTH, DEFAULT_RADIUS, Enchantments, Examined, Facing, INSPECT_RANGE,
-    LEVEL_ADMINS, MARKER_RANGE, MAX_ENERGY, MINE_TICKS, Mining, PumpPlan, Rights,
+    Area, DEFAULT_DEPTH, DEFAULT_RADIUS, Enchantments, Examined, Facing, Filter, INSPECT_RANGE,
+    LEVEL_ADMINS, MARKER_RANGE, MAX_ENERGY, MINE_TICKS, Mining, PumpPlan, Repeats, Rights,
     Stack as DropStack, Tank, Tick, adoptable_link, bedrock_cost, bedrock_removable,
-    break_cost_enchanted, capacity_for, drop_plan, fill_tank, frame_bounds_of, frame_cells,
-    frame_charge, frame_place_list, marker_bounds, may_inspect, may_mine, placement_bounds,
-    pump_chain, pump_edges, remove_bedrock, spawn_protection_from,
+    break_cost_enchanted, capacity_for, drain_tank, drop_plan, fill_tank, frame_bounds_of,
+    frame_cells, frame_charge, frame_place_list, mark_started, marker_bounds, may_inspect,
+    may_mine, placement_bounds, pump_chain, pump_edges, remove_bedrock, repeat_count,
+    spawn_protection_from,
 };
 
 /// The block and its item.
 const QUARRY: &str = "quarryplus:quarry";
 /// The block entity type this mod declares for the block, in its own namespace.
 const QUARRY_TYPE: &str = "quarry";
+/// The block entity type's registry id, which the item's
+/// `minecraft:block_entity_data` payload is tagged with: vanilla's
+/// `TypedEntityData.loadInto` applies only data whose `id` names the block
+/// entity the item is placed as.
+const QUARRY_TYPE_ID: &str = "quarryplus:quarry";
+/// The vanilla component that carries a block entity's saved data on its item
+/// (`BlockItem.updateCustomBlockEntityTag` applies it on placement).
+const BLOCK_ENTITY_DATA: &str = "minecraft:block_entity_data";
+/// The quarry item, resolved in `register` because `block_drops` runs with a
+/// read-only level host that has no item registry.
+static QUARRY_ITEM: OnceLock<ItemKey> = OnceLock::new();
 /// The normal marker block: linked markers bound a quarry's dig area.
 const MARKER: &str = "quarryplus:marker";
 /// The frame block the quarry builds around a marker-adopted dig area.
 const FRAME: &str = "quarryplus:frame";
+/// The creative generator block: upstream's storage push skips it (with the
+/// frame) as a target (`MachineStorage.cantBeStorage`); this port does not
+/// declare it, but the skip stays faithful if content carries it.
+const GENERATOR: &str = "quarryplus:creative_generator";
 /// The unbreakable block the bedrock module may remove.
 const BEDROCK: &str = "minecraft:bedrock";
 /// The pickaxe drops are rolled with (upstream uses a netherite pickaxe).
 const TOOL: &str = "minecraft:netherite_pickaxe";
-/// The internal inventory, shown as a vanilla 3 x 3 grid.
+/// The internal inventory's slot count (shown by the quarry's own menu).
 const INVENTORY_SLOTS: usize = 9;
-/// The vanilla menu that shows the nine slots when the block is used.
-const MENU: &str = "minecraft:generic_3x3";
+/// The quarry's own menu, a content menu type declared in
+/// `data/quarryplus/horizon/menu/quarry_menu.json` (nine slots) and laid out
+/// by the mod's screen - upstream's `GeneralScreenHandler` over its module
+/// container, not a vanilla stand-in.
+const MENU: &str = "quarryplus:quarry_menu";
 /// Fallback when the item registry does not answer (vanilla stacks to 64).
 const FALLBACK_MAX_STACK: u32 = 64;
 /// The pump's tank: 16 buckets of one fluid (upstream storage is unbounded and
@@ -86,16 +110,16 @@ fn write_area(nbt: &mut Compound, area: &Area) {
 /// The saved mining state. The FE amount is the engine's `energy` int, the same field the
 /// block's energy domain keeps its charge in.
 fn read_mining(nbt: &Compound) -> Mining {
+    let efficiency = int(nbt, "enchEff").unwrap_or(0);
     Mining {
-        energy: int(nbt, "energy")
-            .unwrap_or(0)
-            .clamp(0, capacity_for(int(nbt, "enchEff").unwrap_or(0))),
+        energy: runtime::restored_energy(int(nbt, "energy").unwrap_or(0), efficiency),
         progress: int(nbt, "progress").unwrap_or(0).clamp(0, MINE_TICKS - 1),
         cursor: int(nbt, "cursor").unwrap_or(0).max(0) as usize,
         mined: int(nbt, "mined").unwrap_or(0).max(0) as u32,
         skipped: int(nbt, "skipped").unwrap_or(0).max(0) as u32,
         pumped: int(nbt, "pumped").unwrap_or(0).max(0) as u32,
         finished: int(nbt, "finished").unwrap_or(0) != 0,
+        started: int(nbt, "started").unwrap_or(0) != 0,
     }
 }
 
@@ -107,6 +131,7 @@ fn write_mining(nbt: &mut Compound, mining: &Mining) {
     put(nbt, "skipped", mining.skipped as i32);
     put(nbt, "pumped", mining.pumped as i32);
     put(nbt, "finished", i32::from(mining.finished));
+    put(nbt, "started", i32::from(mining.started));
 }
 
 /// Whether the pump module is installed (`/quarryplus pump`; upstream keeps a
@@ -119,6 +144,80 @@ fn pump_enabled(nbt: &Compound) -> bool {
 /// keeps the module item in its module inventory - recorded deviation).
 fn bedrock_enabled(nbt: &Compound) -> bool {
     int(nbt, "bedrock").unwrap_or(0) != 0
+}
+
+/// The repeat-tick module's stack size (`/quarryplus repeat`; upstream keeps
+/// the module item in its module inventory - recorded deviation). 0 is no
+/// module, the plain one action per tick.
+fn repeat_stack(nbt: &Compound) -> i32 {
+    int(nbt, "repeat")
+        .unwrap_or(0)
+        .clamp(0, runtime::MAX_REPEAT_STACK)
+}
+
+/// Whether the experience module is installed (`/quarryplus exp`; upstream
+/// keeps the module item in its module inventory - recorded deviation).
+fn exp_enabled(nbt: &Compound) -> bool {
+    int(nbt, "exp").unwrap_or(0) != 0
+}
+
+/// Whether chest minecarts are swept (`/quarryplus minecart`; upstream's
+/// `removeMinecartWithChest` config defaults to true, so an absent key is on).
+fn minecart_enabled(nbt: &Compound) -> bool {
+    int(nbt, "minecart").unwrap_or(1) != 0
+}
+
+/// The points the experience module holds: upstream's
+/// `HOLDING_EXP_COMPONENT` on the module item, here an int in the saved
+/// compound (the pump tank's pattern).
+fn stored_exp(nbt: &Compound) -> i32 {
+    int(nbt, "expPoints").unwrap_or(0).max(0)
+}
+
+/// Write the held points, dropping the key at zero (an emptied component).
+fn write_exp(nbt: &mut Compound, points: i32) {
+    if points == 0 {
+        nbt.remove(&"expPoints".into());
+        return;
+    }
+    put(nbt, "expPoints", points);
+}
+
+/// The filter module's saved item list (`/quarryplus filter`). Upstream keeps
+/// it on the module item's component and installs the item through its module
+/// inventory - recorded deviation.
+fn read_filter(nbt: &Compound) -> Filter {
+    let key = |name: &str| -> Vec<u16> { name.encode_utf16().collect() };
+    let Some(Tag::List(list)) = nbt
+        .iter()
+        .find(|(stored, _)| stored.0 == key("filter"))
+        .map(|(_, tag)| tag)
+    else {
+        return Filter::default();
+    };
+    Filter::new(list.iter().filter_map(|tag| match tag {
+        Tag::String(id) => Some(id.to_string_lossy()),
+        _ => None,
+    }))
+}
+
+/// Write the filter list back, dropping the key when the list is empty (as an
+/// emptied upstream component is removed).
+fn write_filter(nbt: &mut Compound, filter: &Filter) {
+    if filter.is_empty() {
+        nbt.remove(&"filter".into());
+        return;
+    }
+    nbt.insert(
+        "filter".into(),
+        Tag::List(
+            filter
+                .ids()
+                .iter()
+                .map(|id| Tag::String(id.as_str().into()))
+                .collect(),
+        ),
+    );
 }
 
 /// The pump tank's saved contents, from the engine's `fluids` list (the first
@@ -175,6 +274,51 @@ fn add_fluid(host: &dyn mod_api::Host, level: LevelRef, pos: runtime::Pos, tank:
     }
 }
 
+/// Upstream `removeFluidAt`: what the pump does to one fluid-bearing cell. A
+/// liquid source stores one bucket of its own fluid and takes `replacement`; a
+/// `BucketPickup` (a waterlogged block) is picked up with a bucket - the block
+/// stays, un-waterlogged - and `replacement` is never written; any other cell
+/// takes `replacement`. The tank gains what the cell gave.
+fn remove_fluid_at(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: runtime::Pos,
+    replacement: BlockState,
+    tank: &mut Tank,
+) {
+    let state_text = level
+        .block_state(&*host, pos)
+        .and_then(|state| host.block_state_string(state))
+        .unwrap_or_default();
+    let source = level
+        .fluid_state(&*host, pos)
+        .is_some_and(|fluid| fluid.is_source());
+    match runtime::fluid_removal(&state_text, source) {
+        runtime::FluidRemoval::Bucket => {
+            // The pin's own `BucketPickup.pickupBlock` route; no player, so a
+            // barrier refuses as it does for upstream's non-creative fake one.
+            let picked = host
+                .transaction(|h, tx| Ok::<_, ()>(level.pickup_fluid(h, pos, None, tx)))
+                .ok()
+                .flatten();
+            if let Some(stack) = picked
+                && let Some(key) = stack.key()
+            {
+                let id = key.id(&*host);
+                let amount = i32::try_from(stack.amount).unwrap_or(i32::MAX);
+                let _ = fill_tank(tank, &id, amount, TANK_CAPACITY);
+            }
+        }
+        runtime::FluidRemoval::Liquid => {
+            add_fluid(&*host, level, pos, tank);
+            let _ = level.set_block(&mut *host, pos, replacement, BlockUpdateFlags::CLIENTS);
+        }
+        runtime::FluidRemoval::Other => {
+            let _ = level.set_block(&mut *host, pos, replacement, BlockUpdateFlags::CLIENTS);
+        }
+    }
+}
+
 /// The three vanilla blocks a quarry treats as nothing to mine (the engine's `isAir`,
 /// which the SDK does not publish).
 fn is_air(id: &str) -> bool {
@@ -196,13 +340,34 @@ fn buffer() -> ModEnergyBuffer {
     }
 }
 
-/// The item domain: nine slots, shown as a vanilla 3 x 3 grid. Slice 1 has no external
-/// automation, so no face reaches a slot for a hopper.
+/// The item domain: nine slots, shown as the quarry's own menu and reachable
+/// from every face. Upstream's storage is one side-agnostic `IItemHandler`
+/// (`MachineStorageHandler`: `insertItem` ignores the slot, `extractItem`
+/// takes any index) that the quarry pushes to all six neighbours
+/// (`MachineStorage.passItems` walks every direction), so every face reaches
+/// every slot and a hopper may both fill and drain each one.
 fn container() -> ModContainer {
+    let all: Vec<usize> = (0..INVENTORY_SLOTS).collect();
     ModContainer {
         slots: INVENTORY_SLOTS,
+        faces: std::array::from_fn(|_| all.clone()),
+        inputs: all.clone(),
+        outputs: all,
         menu: Some(MENU.to_owned()),
-        ..ModContainer::default()
+    }
+}
+
+/// The quarry menu's screen layout (upstream's `ModuleScreen`): the nine
+/// machine slots on the module grid, the player inventory at upstream's
+/// (8, 84) in a 176 x 166 panel.
+fn screen_layout() -> Screen {
+    Screen {
+        width: runtime::SCREEN_WIDTH,
+        height: runtime::SCREEN_HEIGHT,
+        slots: (0..INVENTORY_SLOTS).map(runtime::screen_slot).collect(),
+        inventory_x: runtime::SCREEN_INVENTORY_X,
+        inventory_y: runtime::SCREEN_INVENTORY_Y,
+        ..Screen::default()
     }
 }
 
@@ -248,8 +413,8 @@ fn enchanted_tool(host: &dyn mod_api::Host, ench: &Enchantments) -> Option<ItemS
     Some(stack)
 }
 
-/// `/quarryplus info`'s one-line summary of a quarry. The pump part is
-/// appended only when the pump module is installed, so every earlier
+/// `/quarryplus info`'s one-line summary of a quarry. The pump and filter
+/// parts are appended only when they are installed, so every earlier
 /// assertion's line is unchanged.
 fn info_line(
     area: &Area,
@@ -257,6 +422,8 @@ fn info_line(
     capacity: i32,
     inventory: &str,
     pump: Option<&Tank>,
+    filter: usize,
+    exp: Option<i32>,
 ) -> String {
     let state = if mining.finished { "done" } else { "working" };
     let mut line = format!(
@@ -272,6 +439,12 @@ fn info_line(
             (None, _) => "empty".to_owned(),
         };
         line.push_str(&format!(", pump {} cells, tank {held}", mining.pumped));
+    }
+    if filter > 0 {
+        line.push_str(&format!(", filter {filter}"));
+    }
+    if let Some(points) = exp {
+        line.push_str(&format!(", exp {points}"));
     }
     line
 }
@@ -425,9 +598,7 @@ fn scan_marker(
 fn facing_of(host: &dyn mod_api::Host, level: LevelRef, pos: runtime::Pos) -> Option<Facing> {
     let state = level.block_state(host, pos)?;
     let text = host.block_state_string(state)?;
-    let value = text.split("facing=").nth(1)?;
-    let name = value.split([',', ']']).next()?;
-    Facing::from_name(name)
+    Facing::from_name(runtime::state_property(&text, "facing")?)
 }
 
 /// First-tick marker adoption, upstream's placement-time rule moved to the
@@ -551,10 +722,171 @@ fn target_cost(
     Some(hardness.and_then(|h| break_cost_enchanted(h, ench)))
 }
 
-/// One server tick of a quarry: inspect the next unvisited target, skip air/fluids and
-/// unbreakable blocks, advance the four-tick break budget, and destroy a block once with
-/// collected drops.
+/// Write the quarry's own `working` block property: upstream keeps
+/// `QpBlockProperty.WORKING` equal to `QuarryState.isWorking` with
+/// `Level.setBlock(..., UPDATE_ALL)`. `ServerHost::set_block_property` is the
+/// pin's documented property write ("as a furnace's tick sets its `lit` … The
+/// block entity stays"): it changes only `working` on the live state (so
+/// `facing` is kept), writes with `UPDATE_ALL`, and answers false when the
+/// property already has the value. True when the block state changed.
+fn sync_working(host: &mut dyn ServerHost, pos: runtime::Pos, machine: &Mining) -> bool {
+    let value = if runtime::working_state(machine) {
+        "true"
+    } else {
+        "false"
+    };
+    host.set_block_property(pos, "working", value)
+}
+
+/// The game direction a runtime facing names.
+fn direction_of(face: Facing) -> Direction {
+    match face {
+        Facing::North => Direction::North,
+        Facing::South => Direction::South,
+        Facing::East => Direction::East,
+        Facing::West => Direction::West,
+        Facing::Up => Direction::Up,
+        Facing::Down => Direction::Down,
+    }
+}
+
+/// Upstream `MachineStorage.passItems`, run by the push ticker after the machine
+/// ticker every tick whatever the machine's state: walk the six neighbours in
+/// upstream's order (S, W, N, E, DOWN, UP), skip air, the frame and the creative
+/// generator, and offer each stored slot to the neighbour's item handler,
+/// spending at most [`runtime::MAX_TRANSFER`] successful transfers. The port's
+/// storage is its nine slots, not upstream's unbounded keyed map, so one slot is
+/// one entry (recorded deviation). True when anything moved.
+fn push_items(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) -> bool {
+    if event.entity.items.iter().all(Option::is_none) {
+        return false;
+    }
+    let pos = event.pos;
+    let Some(level) = in_place_level(host) else {
+        return false;
+    };
+    let mut transfers = runtime::Transfers::new();
+    'faces: for face in runtime::PUSH_FACES {
+        let offset = face.offset();
+        let target = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
+        let neighbour = block_id(&*host, level, target);
+        if runtime::push_skips(neighbour.as_deref(), FRAME, GENERATOR)
+            || neighbour.as_deref().is_some_and(is_air)
+        {
+            continue;
+        }
+        // The neighbour is reached through the face toward the quarry, as a
+        // hopper above a chest reaches its UP side.
+        let side = direction_of(face).opposite();
+        let Some(storage) = level.capability(&mut *host, &STORAGE, target, Some(side)) else {
+            continue;
+        };
+        for slot in event.entity.items.iter_mut() {
+            let Some(stack) = slot.clone() else {
+                continue;
+            };
+            let resource = ItemResource::of(&stack);
+            let amount = stack.count();
+            let moved = host
+                .transaction(|h, tx| {
+                    Ok::<u64, ()>(storage.insert(h, tx, &resource, u64::from(amount)))
+                })
+                .unwrap_or(0) as u32;
+            if moved == 0 {
+                continue;
+            }
+            let keep = amount - moved;
+            if keep == 0 {
+                *slot = None;
+            } else if let Some(stack) = slot.as_mut() {
+                let _ = stack.set_count(keep);
+            }
+            transfers.record();
+            if !transfers.open() {
+                break 'faces;
+            }
+        }
+    }
+    transfers.done() > 0
+}
+
+/// Upstream `MachineStorage.passFluids`, run by the fluid push ticker after the
+/// item push every tick: walk the six neighbours in upstream's order (S, W, N,
+/// E, DOWN, UP), skip air, the frame and the creative generator, and offer the
+/// tank's fluid to the neighbour's fluid handler, spending at most
+/// [`runtime::MAX_TRANSFER`] successful transfers. The port's tank is one
+/// bounded tank, not upstream's unbounded keyed fluid map, so it is one entry
+/// (recorded deviation); an unresolved stored fluid id is not pushed. True when
+/// anything moved.
+fn push_fluids(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) -> bool {
+    let mut tank = read_tank(&event.entity.nbt);
+    let Some(id) = tank.fluid.clone() else {
+        return false;
+    };
+    if tank.amount <= 0 {
+        return false;
+    }
+    let Some(key) = host.fluid_key(&id) else {
+        return false;
+    };
+    let pos = event.pos;
+    let Some(level) = in_place_level(host) else {
+        return false;
+    };
+    let resource = FluidResource::of(&FluidStack::new(key, 1));
+    let mut transfers = runtime::Transfers::new();
+    for face in runtime::PUSH_FACES {
+        let offset = face.offset();
+        let target = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
+        let neighbour = block_id(&*host, level, target);
+        if runtime::push_skips(neighbour.as_deref(), FRAME, GENERATOR)
+            || neighbour.as_deref().is_some_and(is_air)
+        {
+            continue;
+        }
+        let side = direction_of(face).opposite();
+        let Some(storage) = level.capability(&mut *host, &FLUIDS, target, Some(side)) else {
+            continue;
+        };
+        let offered = u32::try_from(tank.amount).unwrap_or(0);
+        let moved = host
+            .transaction(|h, tx| Ok::<u32, ()>(storage.insert_any(h, tx, &resource, offered)))
+            .unwrap_or(0);
+        if moved == 0 {
+            continue;
+        }
+        drain_tank(&mut tank, i32::try_from(moved).unwrap_or(i32::MAX));
+        transfers.record();
+        if !transfers.open() || tank.amount == 0 {
+            break;
+        }
+    }
+    let changed = transfers.done() > 0;
+    if changed {
+        write_tank(&mut event.entity.nbt, &tank);
+    }
+    changed
+}
+
+/// One server tick of a quarry: the machine tick, then upstream's storage
+/// push tickers (items, then fluids).
 fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+    quarry_machine_tick(host, event);
+    // Upstream registers `MachineStorage.pushItemTicker` and
+    // `MachineStorage.pushFluidTicker` after `QuarryEntity::serverTick`; their
+    // writes belong to this tick too, so a reply of Unchanged from the machine
+    // tick is overridden when either moved.
+    let items = push_items(host, event);
+    let fluids = push_fluids(host, event);
+    if items || fluids {
+        *event.reply = BlockEntityTickReply::Changed;
+    }
+}
+
+/// The machine half of a quarry tick: inspect the next unvisited target, skip air/fluids
+/// and unbreakable blocks, advance the four-tick break budget, and destroy a block once
+/// with collected drops.
+fn quarry_machine_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
     let pos = event.pos;
     let Some(level) = in_place_level(host) else {
         return;
@@ -618,6 +950,12 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
     };
     let before = read_mining(&event.entity.nbt);
     let mut machine = before;
+    // Upstream's state machine leaves WAITING only above 0.5 % of the
+    // capacity (`QuarryEntity.waiting`) and then keeps its active state - and
+    // its working flag - while it waits for FE. `started` is saved with the
+    // machine.
+    let ench = ench_of(&event.entity.nbt);
+    mark_started(&mut machine, capacity_for(ench.efficiency));
     // Frame construction (upstream MAKE_FRAME, before any digging): owed
     // only for marker-adopted areas. All-or-nothing behind the FE gate -
     // upstream places one cell per tick at 15 FE, breaking non-air cells
@@ -656,12 +994,13 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
                 write_mining(&mut event.entity.nbt, &machine);
                 changed = true;
             }
-            if !changed {
-                *event.reply = BlockEntityTickReply::Unchanged;
-            }
-            return;
         }
-        // Cannot pay yet: build nothing and dig nothing this tick.
+        // The block state follows the machine even when the frame cannot be
+        // paid: a waiting quarry is upstream's WAITING (not working), a
+        // started one is working until the area finishes.
+        if sync_working(host, pos, &machine) {
+            changed = true;
+        }
         if !changed {
             *event.reply = BlockEntityTickReply::Unchanged;
         }
@@ -673,9 +1012,27 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
     }
     let border = level.world_border(&*host);
     let rights = mining_rights(host, level);
-    let ench = ench_of(&event.entity.nbt);
     let pump_on = pump_enabled(&event.entity.nbt);
     let bedrock_on = bedrock_enabled(&event.entity.nbt);
+    // The chest-minecart sweep (upstream `shouldRemoveMinecarts`, the
+    // `removeMinecartWithChest` config, default on).
+    let minecart_on = minecart_enabled(&event.entity.nbt);
+    // The filter module (upstream `ItemConverter.ToEmptyConverter`): drops whose
+    // item id is listed are voided after the break, never the break itself.
+    let filter = read_filter(&event.entity.nbt);
+    // The repeat-tick module: the number of state-machine actions this tick may
+    // run (upstream's serverTick loop). Spent only on productive actions, so a
+    // tick without the module is unchanged, and never past the area's end.
+    let mut repeats = Repeats::new(repeat_stack(&event.entity.nbt));
+    // The experience module (upstream `shouldCollectExp`): at x/z multiples of
+    // 3 the orbs in five blocks are stored in the block entity and killed. The
+    // break path spawns a broken block's experience as orbs, so block XP
+    // arrives here too. Upstream holds the points on the module item's
+    // component; this port keeps them in the saved compound - recorded
+    // deviation.
+    let exp_on = exp_enabled(&event.entity.nbt);
+    let exp_before = stored_exp(&event.entity.nbt);
+    let mut exp_points = exp_before;
     // The level's height bounds the pump chain (`getMaxBuildHeight`) and the
     // bedrock module's bottom window (`getMinBuildHeight`).
     let dimension = level.dimension_type(&*host);
@@ -718,11 +1075,184 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
         if !may_mine(target, &target_rights) {
             break;
         }
+        // Upstream's gather-drops branch (`breakBlock`, at x/z multiples of 3,
+        // reached only while the quarry has FE - `hasEnoughEnergy` returns
+        // first otherwise): dropped item entities within five blocks are
+        // converted and stored, then killed; experience orbs are summed into
+        // the exp module.
+        if runtime::sweeps(machine.energy, target) {
+            let min = [
+                f64::from(target[0]) - 5.0,
+                f64::from(target[1]) - 5.0,
+                f64::from(target[2]) - 5.0,
+            ];
+            let max = [
+                f64::from(target[0]) + 6.0,
+                f64::from(target[1]) + 6.0,
+                f64::from(target[2]) + 6.0,
+            ];
+            // The item converter: the identity without the filter module, the
+            // filter's `ToEmptyConverter` with it (upstream applies it here too).
+            // Upstream's storage is unbounded; a stack these nine slots cannot
+            // hold whole stays in the world instead of losing its overflow -
+            // recorded deviation.
+            if let Some(entities) = level.entities_in(&*host, min, max) {
+                for entity in entities {
+                    let Some(item) = host.item_entity(entity) else {
+                        continue;
+                    };
+                    let Some(stack) = item.stack(&*host) else {
+                        continue;
+                    };
+                    if stack.count() == 0 {
+                        continue;
+                    }
+                    if !filter.keeps(&stack.item().id(&*host)) {
+                        // Converted to nothing: the stack is voided, the entity
+                        // still removed, as upstream kills it after converting.
+                        let _ = entity.discard(&mut *host);
+                        continue;
+                    }
+                    let max_stack = host
+                        .max_stack_size(stack.item())
+                        .unwrap_or(FALLBACK_MAX_STACK)
+                        .max(1);
+                    let existing: Vec<Option<DropStack>> = event
+                        .entity
+                        .items
+                        .iter()
+                        .map(|slot| {
+                            slot.as_ref().map(|held| {
+                                DropStack::new(&held.item().id(&*host), held.count(), held.damage())
+                            })
+                        })
+                        .collect();
+                    let key =
+                        DropStack::new(&stack.item().id(&*host), stack.count(), stack.damage());
+                    if !runtime::stores_whole(&existing, &key, max_stack) {
+                        continue;
+                    }
+                    let _ = store_drop(&*host, &mut event.entity.items, stack);
+                    let _ = entity.discard(&mut *host);
+                    changed = true;
+                }
+            }
+            if exp_on && let Some(dimension) = level.dimension().id(&*host) {
+                let orbs = host.experience_orbs(&dimension, min, max);
+                if !orbs.is_empty() {
+                    let worth: Vec<runtime::Orb> = orbs
+                        .iter()
+                        .map(|orb| runtime::Orb {
+                            value: orb.value,
+                            count: orb.count,
+                        })
+                        .collect();
+                    exp_points = runtime::add_exp(exp_points, runtime::sweep_points(&worth));
+                    for orb in &orbs {
+                        // The removal is queued for the level's departure sweep,
+                        // so a later sweep in this tick would read the orb again:
+                        // make it worthless first (this write is immediate), then
+                        // discard it.
+                        let _ = host.set_experience_orb(&dimension, orb.id, Some(0), Some(1), None);
+                        if let Some(entity) = host.entity(orb.id) {
+                            let _ = entity.discard(&mut *host);
+                        }
+                    }
+                }
+            }
+            // The chest-minecart sweep (upstream `shouldRemoveMinecarts`): every
+            // chest minecart in the same five-block box has its whole container
+            // converted into the storage, then is emptied and killed. Emptied
+            // first: a discarded chest minecart still drops what it holds, and
+            // those drops would outlive the sweep. A cart these nine slots cannot
+            // hold whole stays in the world (upstream's storage is unbounded -
+            // recorded deviation).
+            if runtime::removes_minecarts(machine.energy, target, minecart_on)
+                && let Some(entities) = level.entities_in(&*host, min, max)
+            {
+                for entity in entities {
+                    let Some(cart) = host.minecart(entity) else {
+                        continue;
+                    };
+                    if cart.kind(&*host) != Some(MinecartKind::Chest) {
+                        continue;
+                    }
+                    let Some(handler) = entity.capability(host, &ENTITY_ITEMS, ()) else {
+                        continue;
+                    };
+                    // Every non-empty slot, and the part of it the converter keeps.
+                    let mut contents = Vec::new();
+                    let mut kept = Vec::new();
+                    let mut stored = Vec::new();
+                    for index in 0..handler.size(host) {
+                        let Some(resource) = handler.resource(host, index) else {
+                            continue;
+                        };
+                        let amount = handler.amount(host, index);
+                        if amount == 0 {
+                            continue;
+                        }
+                        if filter.keeps(&resource.item().id(&*host)) {
+                            let max_stack = host
+                                .max_stack_size(resource.item())
+                                .unwrap_or(FALLBACK_MAX_STACK)
+                                .max(1);
+                            kept.push(runtime::SweepDrop {
+                                stack: DropStack::new(
+                                    &resource.item().id(&*host),
+                                    amount,
+                                    resource.as_stack().damage(),
+                                ),
+                                max_stack,
+                            });
+                            stored.push((resource.clone(), amount));
+                        }
+                        contents.push((index, resource, amount));
+                    }
+                    let existing: Vec<Option<DropStack>> = event
+                        .entity
+                        .items
+                        .iter()
+                        .map(|slot| {
+                            slot.as_ref().map(|held| {
+                                DropStack::new(&held.item().id(&*host), held.count(), held.damage())
+                            })
+                        })
+                        .collect();
+                    if runtime::minecart_plan(&existing, &kept).is_none() {
+                        continue;
+                    }
+                    for (resource, amount) in &stored {
+                        if let Some(stack) = resource.to_stack(*amount) {
+                            let _ = store_drop(&*host, &mut event.entity.items, stack);
+                        }
+                    }
+                    if !stored.is_empty() {
+                        changed = true;
+                    }
+                    let cleared = host
+                        .transaction(|host, tx| {
+                            let mut cleared = true;
+                            for (index, resource, amount) in &contents {
+                                cleared &=
+                                    handler.extract(host, tx, *index, resource, *amount) == *amount;
+                            }
+                            Ok::<bool, ()>(cleared)
+                        })
+                        .unwrap_or(false);
+                    if cleared {
+                        let _ = entity.discard(&mut *host);
+                        changed = true;
+                    }
+                }
+            }
+        }
         // The pump module (upstream REMOVE_FLUID): a fluid target is drained with
         // its connected chain, the frame edges it touches are dammed, and every
-        // drained or dammed cell costs 125 FE. All-or-nothing: without the FE the
-        // quarry waits on the target (upstream force-charges into the negative -
-        // recorded deviation).
+        // drained or dammed cell costs 125 FE. An edge the chain drains is not
+        // charged again (PumpPlan::new; upstream's HashSet order is the defect).
+        // All-or-nothing: without the FE the quarry waits on the target
+        // (upstream force-charges into the negative - recorded deviation).
         if pump_on
             && let Some(fluid) = level.fluid_state(&*host, target)
             && !fluid.is_empty()
@@ -734,19 +1264,18 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
                     .fluid_state(&*host, cell)
                     .is_some_and(|state| !state.is_empty())
             });
-            let mut edges: Vec<runtime::Pos> = Vec::new();
+            let mut edge_candidates: Vec<runtime::Pos> = Vec::new();
             for cell in &chain {
                 for edge in pump_edges(&frame, *cell) {
-                    if !edges.contains(&edge)
-                        && level
-                            .fluid_state(&*host, edge)
-                            .is_some_and(|state| !state.is_empty())
+                    if level
+                        .fluid_state(&*host, edge)
+                        .is_some_and(|state| !state.is_empty())
                     {
-                        edges.push(edge);
+                        edge_candidates.push(edge);
                     }
                 }
             }
-            let plan = PumpPlan { chain, edges };
+            let plan = PumpPlan::new(chain, edge_candidates);
             if let Some(_cost) = runtime::pump(&mut machine, &area, &plan) {
                 let Some(air) = host.block_state_id("minecraft:air") else {
                     break;
@@ -756,15 +1285,16 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
                 };
                 let mut tank = read_tank(&event.entity.nbt);
                 for cell in &plan.chain {
-                    add_fluid(&*host, level, *cell, &mut tank);
-                    let _ = level.set_block(&mut *host, *cell, air, BlockUpdateFlags::CLIENTS);
+                    remove_fluid_at(host, level, *cell, air, &mut tank);
                 }
                 for edge in &plan.edges {
-                    add_fluid(&*host, level, *edge, &mut tank);
-                    let _ = level.set_block(&mut *host, *edge, damming, BlockUpdateFlags::CLIENTS);
+                    remove_fluid_at(host, level, *edge, damming, &mut tank);
                 }
                 write_tank(&mut event.entity.nbt, &tank);
                 changed = true;
+                if repeats.take(&area, machine.cursor) {
+                    continue;
+                }
                 break;
             }
             break;
@@ -785,6 +1315,9 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
                     let _ = level.set_block(&mut *host, target, air, flags);
                 }
                 changed = true;
+                if repeats.take(&area, machine.cursor) {
+                    continue;
+                }
             }
             break;
         }
@@ -792,7 +1325,13 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
             break;
         };
         match runtime::tick(&mut machine, &area, cost) {
-            Tick::Working | Tick::NoEnergy | Tick::Done => break,
+            Tick::Working => {
+                if repeats.take(&area, machine.cursor) {
+                    continue;
+                }
+                break;
+            }
+            Tick::NoEnergy | Tick::Done => break,
             Tick::Skipped => continue,
             Tick::Broke { pos: at, .. } => {
                 let tool = enchanted_tool(&*host, &ench);
@@ -802,15 +1341,30 @@ fn quarry_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) 
                     .flatten()
                     .unwrap_or_default();
                 for drop in drops {
+                    if !filter.keeps(&drop.item().id(&*host)) {
+                        continue;
+                    }
                     let _ = store_drop(&*host, &mut event.entity.items, drop);
                 }
                 changed = true;
+                if repeats.take(&area, machine.cursor) {
+                    continue;
+                }
                 break;
             }
         }
     }
     if machine != before {
         write_mining(&mut event.entity.nbt, &machine);
+        changed = true;
+    }
+    if exp_points != exp_before {
+        write_exp(&mut event.entity.nbt, exp_points);
+        changed = true;
+    }
+    // The carried `working` property, kept equal to the machine state as
+    // upstream keeps `QpBlockProperty.WORKING` equal to `QuarryState.isWorking`.
+    if sync_working(host, pos, &machine) {
         changed = true;
     }
     // Ticking alone must not dirty the chunk: the tick is `Changed` only when it did.
@@ -866,14 +1420,93 @@ fn feedback(host: &mut dyn ServerHost, line: &str) {
     let _ = host.commands().feedback(Text::literal(line));
 }
 
+/// The `minecraft:block_entity_data` payload a broken quarry's item carries:
+/// the block entity's saved compound tagged with its type id. Vanilla's
+/// `TypedEntityData.loadInto` loads a payload only when its `id` names the
+/// block entity it is placed as, so the tag is what makes the restore apply.
+fn carried_payload(saved: &Compound) -> Compound {
+    let mut payload = saved.clone();
+    payload.insert("id".into(), Tag::String(QUARRY_TYPE_ID.into()));
+    payload
+}
+
+/// The component patch that saves a broken quarry's block entity onto its item.
+fn save_to_item_patch(saved: &Compound) -> Compound {
+    let mut patch = Compound::new();
+    patch.insert(
+        BLOCK_ENTITY_DATA.into(),
+        Tag::Compound(carried_payload(saved)),
+    );
+    patch
+}
+
 /// The quarry: its block entity (ticking, nine slots) and its commands.
 struct Quarry;
 
-// A block entity Part is also the block's Part (the same type answers both), so the trait
-// bound needs an implementation; every `BlockPart` method has its default here — this
-// slice adds no block behaviour of its own.
+// A block entity Part is also the block's Part (the same type answers both),
+// so the trait bound needs an implementation; the block's own hooks come from
+// the block-part table, where [`QuarryBlockPart`] is registered separately
+// (block_entity_part only feeds the block entity dispatch).
 #[mod_api::horizon_part]
 impl BlockPart for Quarry {}
+
+/// The quarry block's own Part: the placement facing. Block hooks dispatch from
+/// the block-part table (`Registrar::block_part`), a different table from the
+/// block entity one the ticking [`Quarry`] Part lives in.
+struct QuarryBlockPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for QuarryBlockPart {
+    /// Upstream `QuarryBlock.getStateForPlacement`: the placed quarry faces the
+    /// placer (the opposite of their horizontal view direction), north for a
+    /// placer without one (a dispenser's context). `/setblock` names the state
+    /// itself and never asks this hook.
+    fn state_for_placement(
+        &self,
+        level: &dyn mod_api::LevelHost,
+        event: &mut mod_api::StateForPlacementEvent<'_>,
+    ) -> Option<Option<mod_api::BlockState>> {
+        if level.state_block(event.state) != Some(QUARRY) {
+            return None;
+        }
+        let facing = runtime::placement_facing(event.context.yaw).name();
+        Some(Some(level.state_with_property(
+            event.state,
+            "facing",
+            facing,
+        )?))
+    }
+}
+
+/// The quarry item's placement notice: vanilla has already merged the carried
+/// `minecraft:block_entity_data` into the new block entity, so this writes the
+/// restored state back through this build's clamps (the energy to the capacity
+/// the restored enchantment levels allow, the tick fields into their ranges) -
+/// the same clamps a running machine's reads apply.
+struct QuarryItemPart;
+
+#[mod_api::horizon_part]
+impl ItemPart for QuarryItemPart {
+    fn on_block_placed_by(&self, host: &mut dyn ServerHost, event: &mut OnBlockPlacedByEvent<'_>) {
+        let Some(level) = in_place_level(host) else {
+            return;
+        };
+        let Some(entity) = quarry_at(&*host, level, event.pos) else {
+            return;
+        };
+        let Some(mut data) = entity.data(&*host) else {
+            return;
+        };
+        // The merged payload can hold values this build never writes (another
+        // version's save, or a hand-written /data merge): write the state back
+        // through the same clamps a fresh read applies (the energy to the
+        // capacity the restored enchantments allow, the tick fields into their
+        // ranges).
+        let mining = read_mining(&data);
+        write_mining(&mut data, &mining);
+        let _ = entity.replace_data(host, data);
+    }
+}
 
 #[mod_api::horizon_part]
 impl BlockEntityPart for Quarry {
@@ -884,6 +1517,12 @@ impl BlockEntityPart for Quarry {
 
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         quarry_tick(host, event);
+    }
+
+    /// The quarry menu's screen, for this block's menu only: upstream's
+    /// module-screen geometry laid over the nine slots.
+    fn screen(&self, _host: &dyn mod_api::Host, event: &mut ScreenEvent<'_>) -> Option<Screen> {
+        (event.block == QUARRY).then(screen_layout)
     }
 }
 
@@ -898,8 +1537,20 @@ impl Hooks for Mod {
         let block = r.block_key(QUARRY);
         let kind = r.block_entity_type(QUARRY_TYPE).blocks(&[QUARRY]).build();
         let _ = r.block_entity_part(&kind, Quarry);
+        // The block's own hooks (placement facing) come from the block-part
+        // table; block_entity_part only feeds the block entity dispatch.
+        r.block_part(block, QuarryBlockPart);
+        // The quarry item hears its own placement (the carried-data clamp),
+        // and its key is kept for `block_drops`, which has no item registry.
+        let item = r.item_key(QUARRY);
+        let _ = QUARRY_ITEM.set(item);
+        r.item_part(item, QuarryItemPart);
         r.block_energy(&block, buffer());
         r.block_container(&block, container());
+        // A broken quarry keeps its nine slots: upstream moves the storage onto
+        // the item (collectImplicitComponents) instead of scattering it, so the
+        // engine must not spill the container beside the payload that carries it.
+        r.block_container_keeps_contents(&block);
         // The pump's tank: one 16-bucket tank, reached from every face.
         let mut tanks = ModFluidTanks::default();
         tanks.tanks = vec![TANK_CAPACITY];
@@ -907,6 +1558,86 @@ impl Hooks for Mod {
         tanks.inputs = vec![0];
         tanks.outputs = vec![0];
         r.block_fluids(&block, tanks);
+    }
+
+    /// A broken quarry's item carries its block entity: the quarry drop gets
+    /// the saved compound as vanilla's `minecraft:block_entity_data` (what
+    /// upstream's `collectImplicitComponents` moves onto the item), so placing
+    /// it back restores the FE, the inventory, the area and the mining state.
+    /// The hook runs inside the level's write with a read-only level host: the
+    /// saved data is read here, and the item it goes on was resolved in
+    /// `register`.
+    fn block_drops(&self, level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) -> Flow {
+        if level.state_block(event.state) != Some(QUARRY) {
+            return Flow::Continue;
+        }
+        let Some(item) = QUARRY_ITEM.get() else {
+            return Flow::Continue;
+        };
+        let Some(entity) = event.block_entity else {
+            return Flow::Continue;
+        };
+        let Some(saved) = level.block_entity_data(entity) else {
+            return Flow::Continue;
+        };
+        let patch = save_to_item_patch(&saved);
+        for drop in event.drops.iter_mut() {
+            if drop.stack.item() == *item {
+                let _ = drop.stack.apply_components(&patch);
+            }
+        }
+        Flow::Continue
+    }
+
+    /// A right click on the quarry opens its menu. The engine's own plain-click
+    /// path does not open a mod block's content menu at this pin (measured on
+    /// bibliocraft; the cookingforblockheads precedent), so the mod asks for its
+    /// own menu through the player handle, as a block's `getMenuProvider` would.
+    /// Both sides consume the click on the quarry so a held item is not used
+    /// behind the menu; only the server opens it, and a refused open leaves the
+    /// click to the game.
+    fn right_click_block(&self, host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
+        if event.cancelled {
+            return Flow::Continue;
+        }
+        let click = event.click;
+        if click.hand != Hand::Main {
+            return Flow::Continue;
+        }
+        let open = match host {
+            HostSide::Server(server) => {
+                let Some(level) = server.level(server.dimension()) else {
+                    return Flow::Continue;
+                };
+                let Some(block) = level.block(&*server, click.pos) else {
+                    return Flow::Continue;
+                };
+                if block.id(&*server) != QUARRY {
+                    return Flow::Continue;
+                }
+                let Some(entity) = server.block_entity(level, click.pos) else {
+                    return Flow::Continue;
+                };
+                let Some(player) = server.player(click.player) else {
+                    return Flow::Continue;
+                };
+                player.open_menu(server, entity).unwrap_or(false)
+            }
+            HostSide::Client(client) => {
+                let Some(level) = client.level(client.dimension()) else {
+                    return Flow::Continue;
+                };
+                let Some(block) = level.block(&*client, click.pos) else {
+                    return Flow::Continue;
+                };
+                block.id(&*client) == QUARRY
+            }
+        };
+        if !open {
+            return Flow::Continue;
+        }
+        *event.cancellation_result = InteractionResult::Success;
+        Flow::Cancel
     }
 
     /// `/quarryplus info|energy|area`.
@@ -935,6 +1666,22 @@ impl Hooks for Mod {
         ));
         event.commands.push(Command::op(
             "quarryplus bedrock <enabled:integer> <pos:block_pos>",
+            2,
+        ));
+        event.commands.push(Command::op(
+            "quarryplus repeat <stack:integer> <pos:block_pos>",
+            2,
+        ));
+        event.commands.push(Command::op(
+            "quarryplus filter <pos:block_pos> <id:text>",
+            2,
+        ));
+        event.commands.push(Command::op(
+            "quarryplus exp <enabled:integer> <pos:block_pos>",
+            2,
+        ));
+        event.commands.push(Command::op(
+            "quarryplus minecart <enabled:integer> <pos:block_pos>",
             2,
         ));
     }
@@ -991,6 +1738,8 @@ impl Hooks for Mod {
                         capacity_for(ench_of(&data).efficiency),
                         &inventory,
                         pump.as_ref(),
+                        read_filter(&data).len(),
+                        exp_enabled(&data).then(|| stored_exp(&data)),
                     ),
                 );
             }
@@ -1238,6 +1987,138 @@ impl Hooks for Mod {
                     },
                 );
             }
+            ["quarryplus", "repeat"] => {
+                let Some(CommandArgumentValue::Integer(stack)) = invocation.argument("stack")
+                else {
+                    feedback(host, "The repeat stack must be a whole number.");
+                    return Flow::Cancel;
+                };
+                let Some(entity) = quarry_at(&*host, level, pos) else {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                };
+                let Some(mut data) = entity.data(&*host) else {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                };
+                let stack = (*stack).clamp(0, runtime::MAX_REPEAT_STACK);
+                put(&mut data, "repeat", stack);
+                if entity.replace_data(host, data).is_err() {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                }
+                feedback(
+                    host,
+                    &format!(
+                        "Quarry repeat module: stack {stack}, {} actions per tick.",
+                        repeat_count(stack)
+                    ),
+                );
+            }
+            ["quarryplus", "filter"] => {
+                let Some(CommandArgumentValue::String(id)) = invocation.argument("id") else {
+                    feedback(host, "The filter entry must be an item id.");
+                    return Flow::Cancel;
+                };
+                let Ok(identifier) = Identifier::parse(id) else {
+                    feedback(host, &format!("Unknown item '{id}'."));
+                    return Flow::Cancel;
+                };
+                let canonical = identifier.to_string();
+                if host.item_key(&identifier).is_none() {
+                    feedback(host, &format!("Unknown item '{id}'."));
+                    return Flow::Cancel;
+                }
+                let Some(entity) = quarry_at(&*host, level, pos) else {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                };
+                let Some(mut data) = entity.data(&*host) else {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                };
+                let mut filter = read_filter(&data);
+                let held = filter.contains(&canonical);
+                let now = filter.toggle(&canonical);
+                if !held && !now {
+                    feedback(
+                        host,
+                        &format!("The filter holds {} items already.", filter.len()),
+                    );
+                    return Flow::Cancel;
+                }
+                write_filter(&mut data, &filter);
+                if entity.replace_data(host, data).is_err() {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                }
+                feedback(
+                    host,
+                    &format!(
+                        "Quarry filter module: {canonical} {}, {} item(s).",
+                        if now { "added" } else { "removed" },
+                        filter.len()
+                    ),
+                );
+            }
+            ["quarryplus", "exp"] => {
+                let Some(CommandArgumentValue::Integer(enabled)) = invocation.argument("enabled")
+                else {
+                    feedback(host, "The experience switch must be a whole number.");
+                    return Flow::Cancel;
+                };
+                let Some(entity) = quarry_at(&*host, level, pos) else {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                };
+                let Some(mut data) = entity.data(&*host) else {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                };
+                let on = *enabled != 0;
+                put(&mut data, "exp", i32::from(on));
+                if entity.replace_data(host, data).is_err() {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                }
+                feedback(
+                    host,
+                    if on {
+                        "Quarry experience module: on."
+                    } else {
+                        "Quarry experience module: off."
+                    },
+                );
+            }
+            ["quarryplus", "minecart"] => {
+                let Some(CommandArgumentValue::Integer(enabled)) = invocation.argument("enabled")
+                else {
+                    feedback(host, "The minecart switch must be a whole number.");
+                    return Flow::Cancel;
+                };
+                let Some(entity) = quarry_at(&*host, level, pos) else {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                };
+                let Some(mut data) = entity.data(&*host) else {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                };
+                let on = *enabled != 0;
+                put(&mut data, "minecart", i32::from(on));
+                if entity.replace_data(host, data).is_err() {
+                    feedback(host, "No Quarry there.");
+                    return Flow::Cancel;
+                }
+                feedback(
+                    host,
+                    if on {
+                        "Quarry minecart sweep: on."
+                    } else {
+                        "Quarry minecart sweep: off."
+                    },
+                );
+            }
             _ => return Flow::Continue,
         }
         Flow::Cancel
@@ -1257,6 +2138,7 @@ mod tests {
             skipped: 1,
             pumped: 3,
             finished: false,
+            started: true,
         }
     }
 
@@ -1264,6 +2146,21 @@ mod tests {
     fn the_mining_state_round_trips_through_the_saved_compound() {
         let mining = sample_mining();
         let mut nbt = Compound::new();
+        write_mining(&mut nbt, &mining);
+        assert_eq!(read_mining(&nbt), mining);
+    }
+
+    #[test]
+    fn the_started_flag_round_trips_through_the_saved_compound() {
+        let mut nbt = Compound::new();
+        assert!(
+            !read_mining(&nbt).started,
+            "a fresh quarry has not left WAITING"
+        );
+        let mining = Mining {
+            started: true,
+            ..sample_mining()
+        };
         write_mining(&mut nbt, &mining);
         assert_eq!(read_mining(&nbt), mining);
     }
@@ -1308,14 +2205,35 @@ mod tests {
     }
 
     #[test]
-    fn the_inventory_is_nine_slots_shown_as_a_three_by_three_menu() {
+    fn the_inventory_is_nine_slots_shown_as_the_quarrys_own_menu() {
         let container = container();
         assert_eq!(container.slots, INVENTORY_SLOTS);
-        assert_eq!(container.menu.as_deref(), Some(MENU));
-        // Slice 1 has no external automation: no face reaches a slot.
-        assert!(container.faces.iter().all(Vec::is_empty));
-        assert!(container.inputs.is_empty());
-        assert!(container.outputs.is_empty());
+        // The mod's own content menu, not a vanilla stand-in.
+        assert_eq!(container.menu.as_deref(), Some("quarryplus:quarry_menu"));
+    }
+
+    #[test]
+    fn the_container_exposes_every_face_and_slot_to_automation() {
+        let container = container();
+        let all: Vec<usize> = (0..INVENTORY_SLOTS).collect();
+        // Upstream's storage is one IItemHandler with no per-slot or per-side
+        // restriction (`insertItem` ignores the slot, `extractItem` takes any
+        // index) and the quarry pushes it to every neighbour
+        // (`MachineStorage.passItems` walks all six directions), so every face
+        // reaches every slot and a hopper may both put into and take from each.
+        let every_face: [Vec<usize>; 6] = std::array::from_fn(|_| all.clone());
+        assert_eq!(container.faces, every_face);
+        assert_eq!(container.inputs, all, "a hopper may put into every slot");
+        assert_eq!(container.outputs, all, "a hopper may take from every slot");
+    }
+
+    #[test]
+    fn the_screen_shows_all_nine_slots_of_the_quarrys_menu() {
+        let screen = screen_layout();
+        assert_eq!(screen.slots.len(), INVENTORY_SLOTS);
+        assert!(screen.slots.iter().all(Option::is_some));
+        assert_eq!((screen.width, screen.height), (176.0, 166.0));
+        assert_eq!((screen.inventory_x, screen.inventory_y), (8.0, 84.0));
     }
 
     #[test]
@@ -1328,12 +2246,20 @@ mod tests {
             ..Mining::default()
         };
         assert_eq!(
-            info_line(&area, &done, 10_000, "minecraft:cobblestone x27", None),
+            info_line(
+                &area,
+                &done,
+                10_000,
+                "minecraft:cobblestone x27",
+                None,
+                0,
+                None
+            ),
             "Quarry: 1/10000 FE, mined 27 of 27, done, inventory minecraft:cobblestone x27"
         );
         let working = Mining::default();
         assert!(
-            info_line(&area, &working, 10_000, "empty", None)
+            info_line(&area, &working, 10_000, "empty", None, 0, None)
                 .ends_with("mined 0 of 27, working, inventory empty")
         );
     }
@@ -1350,14 +2276,22 @@ mod tests {
             amount: 4000,
         };
         assert_eq!(
-            info_line(&area, &mining, 10_000, "empty", Some(&tank)),
+            info_line(&area, &mining, 10_000, "empty", Some(&tank), 0, None),
             "Quarry: 0/10000 FE, mined 0 of 27, working, inventory empty, pump 4 cells, tank 4000 mB minecraft:water"
         );
         assert_eq!(
-            info_line(&area, &mining, 10_000, "empty", Some(&Tank::default())),
+            info_line(
+                &area,
+                &mining,
+                10_000,
+                "empty",
+                Some(&Tank::default()),
+                0,
+                None
+            ),
             "Quarry: 0/10000 FE, mined 0 of 27, working, inventory empty, pump 4 cells, tank empty"
         );
-        assert!(!info_line(&area, &mining, 10_000, "empty", None).contains("pump"));
+        assert!(!info_line(&area, &mining, 10_000, "empty", None, 0, None).contains("pump"));
     }
 
     #[test]
@@ -1409,5 +2343,87 @@ mod tests {
             runtime::MAX_REPEAT_STACK,
             "a stack clamps to 64"
         );
+    }
+
+    #[test]
+    fn the_filter_list_round_trips_through_the_saved_compound() {
+        let mut nbt = Compound::new();
+        assert!(read_filter(&nbt).is_empty(), "a fresh entity has no filter");
+        let mut filter = runtime::Filter::default();
+        filter.toggle("minecraft:cobblestone");
+        filter.toggle("minecraft:dirt");
+        write_filter(&mut nbt, &filter);
+        assert_eq!(read_filter(&nbt), filter);
+        let one = runtime::Filter::new(["minecraft:cobblestone".to_owned()]);
+        write_filter(&mut nbt, &one);
+        assert_eq!(read_filter(&nbt), one);
+        write_filter(&mut nbt, &runtime::Filter::default());
+        assert!(
+            read_filter(&nbt).is_empty(),
+            "an emptied filter drops the key"
+        );
+        nbt.insert("filter".into(), Tag::List(vec![Tag::Int(3)]));
+        assert!(
+            read_filter(&nbt).is_empty(),
+            "a non-string entry is ignored"
+        );
+    }
+
+    #[test]
+    fn the_exp_module_reads_its_flag_and_stored_points() {
+        let mut nbt = Compound::new();
+        assert!(!exp_enabled(&nbt), "a fresh entity has no exp module");
+        assert_eq!(stored_exp(&nbt), 0);
+        put(&mut nbt, "exp", 1);
+        assert!(exp_enabled(&nbt));
+        put(&mut nbt, "expPoints", 12);
+        assert_eq!(stored_exp(&nbt), 12);
+        write_exp(&mut nbt, 0);
+        assert_eq!(stored_exp(&nbt), 0, "an emptied store reads as none");
+        assert!(
+            !nbt.iter()
+                .any(|(key, _)| key.0 == "expPoints".encode_utf16().collect::<Vec<_>>()),
+            "an emptied store drops the key"
+        );
+    }
+
+    #[test]
+    fn the_info_line_appends_experience_only_when_installed() {
+        let area = Area::default_at([0, 100, 0], 1, 3);
+        let mining = Mining::default();
+        assert_eq!(
+            info_line(&area, &mining, 10_000, "empty", None, 0, Some(5)),
+            "Quarry: 0/10000 FE, mined 0 of 27, working, inventory empty, exp 5"
+        );
+        assert!(!info_line(&area, &mining, 10_000, "empty", None, 0, None).contains("exp"));
+    }
+
+    #[test]
+    fn a_fresh_quarry_removes_chest_minecarts() {
+        let mut nbt = Compound::new();
+        assert!(
+            minecart_enabled(&nbt),
+            "the removeMinecartWithChest config defaults to on"
+        );
+        put(&mut nbt, "minecart", 0);
+        assert!(!minecart_enabled(&nbt));
+        put(&mut nbt, "minecart", 1);
+        assert!(minecart_enabled(&nbt));
+    }
+
+    #[test]
+    fn the_carried_payload_is_the_saved_data_tagged_with_the_quarry_type() {
+        let mut saved = Compound::new();
+        put(&mut saved, "energy", 926);
+        let payload = carried_payload(&saved);
+        assert_eq!(int(&payload, "energy"), Some(926));
+        let id = payload.get(&"id".into());
+        assert_eq!(id, Some(&Tag::String("quarryplus:quarry".into())));
+        assert_eq!(int(&saved, "id"), None, "the saved data is not mutated");
+        let patch = save_to_item_patch(&saved);
+        let Some(Tag::Compound(data)) = patch.get(&BLOCK_ENTITY_DATA.into()) else {
+            panic!("the patch holds the block entity data component");
+        };
+        assert_eq!(int(data, "energy"), Some(926));
     }
 }
