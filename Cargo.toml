@@ -6,7 +6,7 @@
 #
 # Cargo's name and version are not the mod's identity: horizon-mod.toml is.
 name = "quarryplus"
-version = "0.2.0"
+version = "0.2.41"
 edition = "2024"
 license = "LGPL-3.0-only"
 description = "QuarryPlus for Horizon: the Quarry machine and its carried content"
