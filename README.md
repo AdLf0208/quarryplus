@@ -3,7 +3,7 @@
 A native Horizon port of **QuarryPlus 21.1.165** (`Kotori316/QuarryPlus`,
 **LGPL-3.0-only**): an FE-powered Quarry block that mines a bounded area
 downward and collects the drops into its internal inventory. Package
-version **0.2.41** (markers/frames, the flexible and chunk markers, the placement default area, the DigMinY
+version **0.2.42** (markers/frames, the flexible and chunk markers, the placement default area, the DigMinY
 floor, enchantments, the pump, bedrock, repeat-tick, filter and experience
 modules, the item-entity and chest-minecart sweeps, the quarry's own
 `working` block state, its placement facing, save-to-item, its own menu and
@@ -17,7 +17,9 @@ edge the chain drains is never charged or dammed again; the advanced quarry
 (upstream's Chunk Destroyer) breaks a whole (x, z) column per target for
 search energy plus its column's cost, sweeping item entities, falling blocks,
 experience orbs (with the exp module) and chest minecarts from its column box at every target, and damping the frame-edge fluids beside each block it breaks; the advanced pump drains a layer of
-fluid per target into its tank; see `notes.md` for
+fluid per target into its tank, scaling its capacity with Efficiency and damming
+outside-range horizontal neighbours with `quarryplus:frame[damming=true]` when
+`placeFrame` is on; see `notes.md` for
 the gaps).
 
 **LOCAL-ONLY** until the maintainer approves publishing (ARCHITECTURE.md §8).

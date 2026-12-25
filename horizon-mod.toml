@@ -1,6 +1,6 @@
 id = "quarryplus"
 name = "QuarryPlus"
-version = "0.2.41"
+version = "0.2.42"
 description = """Adds machines to make a big hole in your world. This slice is the Quarry: a bounded
 3 x 3 shaft dug from the top down, a 10,000 FE buffer that pays 25 FE per point of block hardness, and
 a nine-slot inventory that keeps the drops (hoppers can fill and drain it from every face, and
@@ -30,6 +30,6 @@ side = "both"
 capabilities = ["registries"]
 
 [native]
-game = "26.3"
-horizon = "c666da0ce8ba97d5542e9d321d40f9df10455e29"
+game = "26.4.1"
+horizon = "ee172b7b26ebc080a62d0914363e5e3c4de68c84"
 mixins = "4b21053b491513f3991272cca1898e39889de06c"

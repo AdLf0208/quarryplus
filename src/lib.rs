@@ -23,8 +23,8 @@ use mod_api::{
     InteractionResult, ItemKey, ItemPart, ItemResource, ItemStack, LevelHost, LevelRef,
     MinecartKind, ModContainer, ModEnergyBuffer, ModFluidTanks, OnBlockPlacedByEvent,
     PlayerDestroyedBlockEvent, RegisterCommandsEvent, Registrar, RegistrationContext,
-    RightClickBlockEvent, RunModCommandEvent, STORAGE, Screen, ScreenEvent, ScreenSlot, ServerHost,
-    Tag, Text, TicketController, TicketOwner, ValidateTicketsEvent,
+    RightClickBlockEvent, RunModCommandEvent, STORAGE, Screen, ScreenEvent, ServerHost, Tag, Text,
+    TicketController, TicketOwner, ValidateTicketsEvent,
 };
 
 use runtime::{
@@ -445,7 +445,6 @@ fn buffer() -> ModEnergyBuffer {
         max_extract: 0,
         insert_faces: [true; 6],
         extract_faces: [false; 6],
-        facing: None,
     }
 }
 
@@ -458,7 +457,6 @@ fn adv_buffer() -> ModEnergyBuffer {
         max_extract: 0,
         insert_faces: [true; 6],
         extract_faces: [false; 6],
-        facing: None,
     }
 }
 
@@ -475,7 +473,6 @@ fn adv_pump_buffer() -> ModEnergyBuffer {
         max_extract: 0,
         insert_faces: [true; 6],
         extract_faces: [false; 6],
-        facing: None,
     }
 }
 
@@ -511,7 +508,6 @@ fn container() -> ModContainer {
         inputs: all.clone(),
         outputs: all,
         menu: Some(MENU.to_owned()),
-        facing: None,
     }
 }
 
@@ -534,15 +530,7 @@ fn screen_layout() -> Screen {
     Screen {
         width: runtime::SCREEN_WIDTH,
         height: runtime::SCREEN_HEIGHT,
-        slots: (0..INVENTORY_SLOTS)
-            .map(runtime::screen_slot)
-            .map(|slot| {
-                slot.map(|position| ScreenSlot {
-                    position,
-                    no_item_icon: None,
-                })
-            })
-            .collect(),
+        slots: (0..INVENTORY_SLOTS).map(runtime::screen_slot).collect(),
         inventory_x: runtime::SCREEN_INVENTORY_X,
         inventory_y: runtime::SCREEN_INVENTORY_Y,
         ..Screen::default()
@@ -1918,11 +1906,13 @@ fn adv_machine_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<
             let mut y = pos[1] - 1;
             while y >= floor {
                 let at = [target[0], y, target[2]];
-                let Some(block) = level.block(&*host, at) else {
-                    y -= 1;
-                    continue;
-                };
-                let block_id = block.id(&*host);
+                // At 26.4.1 a water-only cell answers no block key (name null),
+                // so the fluid state alone classifies it; an absent block must
+                // not hide a flowing fluid from the clean-up walk.
+                let block_id = level
+                    .block(&*host, at)
+                    .map(|block| block.id(&*host))
+                    .unwrap_or_default();
                 let fluid_non_source = level
                     .fluid_state(&*host, at)
                     .is_some_and(|fluid| !fluid.is_empty() && !fluid.is_source());
@@ -2017,6 +2007,15 @@ fn adv_pump_drain_once(host: &mut dyn ServerHost, event: &mut BlockEntityTickEve
     let mut finished = stored_finished;
     let downward = int(&event.entity.nbt, "searchDownward").unwrap_or(0) != 0;
     let delete = int(&event.entity.nbt, "deleteFluid").unwrap_or(0) != 0;
+    // Upstream AdvPumpEntity.java:51 `public boolean placeFrame = true`: absent
+    // NBT means the damming frame is on, and `/quarryplus advpump <frame> ...`
+    // writes the switch as an int.
+    let place_frame = int(&event.entity.nbt, "placeFrame").unwrap_or(1) != 0;
+    let damming = if place_frame {
+        host.block_state_id("quarryplus:frame[damming=true]")
+    } else {
+        None
+    };
     // Upstream `range(level)`: Fortune raises the radius and Silk Touch counts
     // as level three.
     let range = runtime::adv_pump_range(ench.fortune, ench.silk_touch);
@@ -2077,6 +2076,31 @@ fn adv_pump_drain_once(host: &mut dyn ServerHost, event: &mut BlockEntityTickEve
             !delete,
         );
         changed = true;
+        // Upstream AdvPumpEntity.java:100-104: after a successful pumpFluid
+        // on target t, when placeFrame is on, every horizontal neighbour of
+        // t outside the layer's inRangePredicate is dammed with
+        // quarryplus:frame[damming=true] by pumpFluid(..., false) - no FE
+        // charge, and its source bucket still goes into the tank.
+        if let Some(damming) = damming {
+            for edge in runtime::adv_pump_damming_edges(init, range, *cell) {
+                let Some(fluid) = level.fluid_state(&*host, edge) else {
+                    continue;
+                };
+                if fluid.is_empty() {
+                    continue;
+                }
+                remove_fluid_at(
+                    host,
+                    level,
+                    edge,
+                    damming,
+                    &mut tank,
+                    runtime::ADV_PUMP_FLUID_CAPACITY,
+                    !delete,
+                );
+                changed = true;
+            }
+        }
     }
     if can_work && target.is_empty() {
         // Go to the next Y, unless fluid flowed back in.

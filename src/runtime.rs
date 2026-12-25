@@ -1600,7 +1600,9 @@ pub fn clean_cell(block: &str, fluid_non_source: bool, soft_block: &str) -> Clea
         || block == "minecraft:stone"
         || block == "minecraft:cobblestone"
         || fluid_non_source;
-    if condition && block != "minecraft:air" {
+    // At 26.4.1 a flowing fluid is often an air block carrying a fluid state
+    // alone; the air guard must not hide a non-source fluid from the walk.
+    if condition && (block != "minecraft:air" || fluid_non_source) {
         CleanAction::Remove
     } else {
         CleanAction::Keep
@@ -1779,6 +1781,19 @@ pub fn in_pump_range(center: Pos, pos: Pos, range: i32) -> bool {
     let dz = i64::from(center[2]) - i64::from(pos[2]);
     let range = i64::from(range.max(0));
     dx * dx + dz * dz < range * range
+}
+
+/// Upstream `AdvPumpEntity.drainOnce` `placeFrame` edges (AdvPumpEntity.java:100-104):
+/// the horizontal neighbours of a drained target `cell` that fail the layer's
+/// `inRangePredicate` and so are dammed with `quarryplus:frame[damming=true]`
+/// for no FE charge. Iterated in Minecraft's `Plane.HORIZONTAL` order.
+pub fn adv_pump_damming_edges(center: Pos, range: i32, cell: Pos) -> Vec<Pos> {
+    const HORIZONTAL: [Pos; 4] = [[0, 0, -1], [1, 0, 0], [0, 0, 1], [-1, 0, 0]];
+    HORIZONTAL
+        .into_iter()
+        .map(|offset| [cell[0] + offset[0], cell[1], cell[2] + offset[2]])
+        .filter(|edge| !in_pump_range(center, *edge, range))
+        .collect()
 }
 
 /// The Manhattan distance upstream sorts by (`BlockPos.distManhattan`).
@@ -4111,11 +4126,15 @@ mod tests {
             clean_cell("minecraft:cobblestone", false, soft),
             CleanAction::Remove
         );
-        // A non-source fluid is removed whatever block carries it.
+        // A non-source fluid is removed whatever block carries it, including a
+        // plain air block at 26.4.1 where flowing water is a fluid state only.
         assert_eq!(
             clean_cell("minecraft:water", true, soft),
             CleanAction::Remove
         );
+        assert_eq!(clean_cell("minecraft:air", true, soft), CleanAction::Remove);
+        // At 26.4.1 a water-only cell has no block key at all.
+        assert_eq!(clean_cell("", true, soft), CleanAction::Remove);
         // A source fluid is left for the dig's own drain path.
         assert_eq!(
             clean_cell("minecraft:water", false, soft),
@@ -4263,6 +4282,25 @@ mod tests {
             "a corner is outside the circle"
         );
         assert!(in_pump_range([0, 0, 0], [0, 1000, 31], 32), "Y is ignored");
+    }
+
+    #[test]
+    fn the_adv_pump_damming_edges_are_outside_range_horizontal_neighbours() {
+        // Upstream AdvPumpEntity.drainOnce placeFrame: the four horizontal
+        // neighbours of a drained target whose position fails
+        // target.getPredicate() (inRangePredicate, radius exclusive).
+        let center = [0, 9, 0];
+        assert_eq!(adv_pump_damming_edges(center, 2, [1, 9, 0]), [[2, 9, 0]]);
+        assert_eq!(
+            adv_pump_damming_edges(center, 2, [1, 9, 1]),
+            [[2, 9, 1], [1, 9, 2]]
+        );
+        assert!(adv_pump_damming_edges(center, 2, [0, 9, 0]).is_empty());
+        assert_eq!(
+            adv_pump_damming_edges([0, 9, 0], 2, [1, 3, 1]),
+            [[2, 3, 1], [1, 3, 2]],
+            "the edge keeps the drained cell's Y, not the centre's"
+        );
     }
 
     #[test]

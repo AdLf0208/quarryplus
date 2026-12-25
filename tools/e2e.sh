@@ -457,16 +457,18 @@
 # 2000 mB);
 # SELFTEST=AP14 (or SELFTEST_AP14=1) flips AP14's efficiency-0 denominator
 # (asserting the scaled 32768 FE, which must fail against the observed 1024);
+# SELFTEST=AP15 (or SELFTEST_AP15=1) flips AP15's damming frame (asserting the
+# outside-range source stayed water, which must fail against the damming frame);
 # SELFTEST=AQ (or SELFTEST_AQ=1) flips AQ's crafted advanced pump count.
 set -euo pipefail
 export LC_ALL=C
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/quarryplus
-PIN_BIN=$CLONE/ports/_shared/bin/horizon-c666da0
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
+PIN_BIN=$CLONE/ports/_shared/bin/horizon-ee172b7
 CTL=${CTL:-$PIN_BIN/horizon-ctl}
 GAME=${GAME:-$PORT/target/horizon-cargo/fast/horizon-client}
-RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
+RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.4.1}}
 SOCK=${SOCK:-/tmp/opencode/quarryplus-e2e.sock}
 SELFTEST=${SELFTEST:-0}
 SELFTEST_Z=${SELFTEST_Z:-0}
@@ -507,6 +509,7 @@ SELFTEST_AP11=${SELFTEST_AP11:-0}
 SELFTEST_AP12=${SELFTEST_AP12:-0}
 SELFTEST_AP13=${SELFTEST_AP13:-0}
 SELFTEST_AP14=${SELFTEST_AP14:-0}
+SELFTEST_AP15=${SELFTEST_AP15:-0}
 SELFTEST_AQ=${SELFTEST_AQ:-0}
 KEEP=${KEEP:-0}
 WORLD=QuarryPlusE2E
@@ -2949,12 +2952,16 @@ say "quarryplus energy 1344 540 100 0"
 ctl wait 40
 expect_adv_info 540 100 0 ": 0/50000 FE, mined 8 of 9"
 # Leftovers in already-dug columns (0..7), sealed with dirt (not on the clean
-# list): 541,99,-1 is a source with a falling water cell under it at 541,98,-1
-# (a non-source fluid the clean-up removes while the source stays), and
-# 541,99,0 is a soft block. 539,98,1 is the last column's source, sealed.
+# list): 541,99,-1 is a source that stays; 541,99,0 is a soft block; and
+# 540,98,-1 is a sealed flowing cell (minecraft:water[level=3], non-source at
+# 26.4.1 - a falling cell directly under a source now reads level=8, which the
+# pin treats as source-like) that the clean-up removes. 539,98,1 is the last
+# column's source, sealed.
 overworld "setblock 541 99 -1 minecraft:water"
 overworld "setblock 541 99 0 quarryplus:soft_block"
-overworld "setblock 540 98 -1 minecraft:dirt"
+overworld "setblock 541 98 -1 minecraft:dirt"
+overworld "setblock 540 98 -1 minecraft:water[level=3]"
+overworld "setblock 541 98 0 minecraft:dirt"
 overworld "setblock 541 98 1 minecraft:dirt"
 overworld "setblock 540 98 0 minecraft:dirt"
 overworld "setblock 540 98 1 minecraft:dirt"
@@ -2965,7 +2972,7 @@ overworld "setblock 539 98 1 minecraft:water"
 overworld "setblock 540 99 -1 minecraft:dirt"
 overworld "setblock 542 99 -1 minecraft:dirt"
 ctl wait 10
-af9_flow_before=$(ctl block 541 98 -1 | jq -c '{name, state}')
+af9_flow_before=$(ctl block 540 98 -1 | jq -c '{name, state}')
 echo "  fluid cell before the clean-up: $af9_flow_before (corroboration; the assertion is the cleaned count)"
 say "quarryplus energy 248 540 100 0"
 # The walk reads y=99 before y=98 in a column, so the soft block turning air
@@ -2982,7 +2989,17 @@ af9_src=$(block_name 541 99 -1)
 echo "  after: soft $af9_soft; kept source $af9_src"
 [ "$af9_soft" = "minecraft:air" ] || fail "the soft block was not cleaned up (541,99,0 reads '$af9_soft')"
 [ "$af9_src" = "minecraft:water" ] || fail "the clean-up removed a source fluid (541,99,-1 reads '$af9_src')"
+# The walk reads y=99 before y=98 in a column, so the soft block turning air
+# does not mean the flowing cell below has been counted yet; give the walk up
+# to 30 ticks to finish before reading the final count (the assertion below
+# still fails if it never reaches 2).
 af9_line=$(adv_info 540 100 0)
+for _ in $(seq 1 30); do
+    af9_cleaned=$(printf '%s' "$af9_line" | sed -n 's/.*cleaned \([0-9]*\).*/\1/p')
+    [ "$af9_cleaned" = 2 ] && break
+    ctl wait 1 >/dev/null
+    af9_line=$(adv_info 540 100 0)
+done
 echo "  adv info(540,100,0): $af9_line"
 case "$af9_line" in
     *": 0/50000 FE, mined 9 of 9, done,"*) ;;
@@ -3697,6 +3714,64 @@ if [ "$SELFTEST" = AP14 ] || [ "$SELFTEST_AP14" = 1 ]; then
     [ "$ap14_den" = 32768 ] || fail "the efficiency-0 pump reads a $ap14_den FE denominator, expected 32768 (selftest flip)"
 fi
 
+echo "== AP15: placeFrame damms fluid outside the circular range =="
+# Upstream AdvPumpEntity.java:51 (placeFrame = true by default) and :100-104:
+# after a successful pumpFluid on target t, each of the four horizontal
+# neighbours of t failing target.getPredicate() (inRangePredicate, dx^2+dz^2
+# >= range^2, radius 32 by default) is drained with pumpFluid(..., damming
+# frame, false) - no FE charge. Here a sealed straight water tube runs from
+# x=860 to x=892 at y=99: (891,99,0) is the outermost in-range source (31^2
+# < 32^2), (892,99,0) is its horizontal outside neighbour (32^2 >= 32^2).
+# With 100 FE the pump drains (891,99,0) for 100 FE and damms (892,99,0) for
+# free -> tank 2000 mB; with placeFrame off the outside source stays water.
+ap_clear 860
+overworld "fill 860 99 -1 892 99 1 minecraft:stone"
+overworld "fill 860 100 -1 892 100 1 minecraft:stone"
+overworld "fill 860 99 0 892 99 0 minecraft:water"
+overworld "setblock 860 100 0 quarryplus:adv_pump"
+ctl wait 6
+say "quarryplus energy 100 860 100 0"
+ctl wait 30
+expect_pump_info 860 100 0 "Adv Pump: 0/1024 FE, tank 2000 mB/512000 mB minecraft:water"
+ap15_in=$(block_name 891 99 0)
+ap15_out=$(block_is 892 99 0 'quarryplus:frame[damming=true]')
+echo "  in-range source: $ap15_in; outside neighbour frame[damming=true]: $ap15_out"
+[ "$ap15_in" = "quarryplus:soft_block" ] || fail "the in-range source is '$ap15_in', expected quarryplus:soft_block"
+[ "$ap15_out" = true ] || fail "the outside-range source was not dammed (block_is frame[damming=true] -> $ap15_out)"
+overworld "tp @s 887.5 101 4.5"
+ctl look 135 -15
+ctl wait 4
+ctl screenshot "$SHOTS/adv-pump-placeframe.png" >/dev/null || fail "the screenshot of the placeFrame scene failed"
+if [ "$SELFTEST" = AP15 ] || [ "$SELFTEST_AP15" = 1 ]; then
+    echo "(selftest: must fail): asserting the outside-range source stayed minecraft:water"
+    ap15_still=$(block_is 892 99 0 'minecraft:water')
+    [ "$ap15_still" = true ] || fail "the outside-range source is not minecraft:water, expected no damming (selftest flip)"
+fi
+
+# Differential: placeFrame off leaves the same outside source untouched.
+ap_clear 864
+overworld "fill 864 99 -1 896 99 1 minecraft:stone"
+overworld "fill 864 100 -1 896 100 1 minecraft:stone"
+overworld "fill 864 99 0 896 99 0 minecraft:water"
+overworld "setblock 864 100 0 quarryplus:adv_pump"
+ctl wait 6
+say "quarryplus advpump 0 0 0 864 100 0"
+ctl wait 3
+ap15_msg=$(ctl messages 10 | jq -r '.chat[]' | grep -m1 'Advanced pump:' || true)
+echo "  switches: $ap15_msg"
+case "$ap15_msg" in
+    *"frame off"*) ;;
+    *) fail "the advpump reply lacks frame off: $ap15_msg" ;;
+esac
+say "quarryplus energy 100 864 100 0"
+ctl wait 30
+expect_pump_info 864 100 0 "Adv Pump: 0/1024 FE, tank 1000 mB/512000 mB minecraft:water"
+ap15_off_in=$(block_name 895 99 0)
+ap15_off_out=$(block_name 896 99 0)
+echo "  frame off: in-range $ap15_off_in; outside $ap15_off_out"
+[ "$ap15_off_in" = "quarryplus:soft_block" ] || fail "the in-range source is '$ap15_off_in', expected quarryplus:soft_block"
+[ "$ap15_off_out" = "minecraft:water" ] || fail "with placeFrame off the outside source is '$ap15_off_out', expected minecraft:water"
+
 echo "== AQ: the carried advanced pump recipe crafts in a crafting table =="
 # Parity rule: a carried recipe never crafted is dead data. The advanced pump
 # recipe ibi / rdr / imi names #c:ingots/iron, minecraft:bucket,
@@ -3760,4 +3835,4 @@ done
 ctl close >/dev/null
 ctl wait 2
 
-echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, a block outside the area stayed, linked markers bounded a fallback dig area, authentic first-tick adoption consumed the markers, refunded 4, mined exactly 36, frame construction built 44 cells for 660 FE before digging, the placement default area framed 92 cells for 1380 FE and dug its 243-block interior down to the floor exactly, the pump drained a 1-cell chain and dammed a corner frame edge for 250 FE into a 2000 mB water tank, enchantment coefficients debited 187/9/150/150 FE with a 60000 capacity under efficiency 5, the bedrock module charged 5000 FE to remove bottom-window bedrock while keeping the FE elsewhere, the repeat-tick module ran two actions per tick (4 blocks for 148 FE where the plain run mined 2), the filter module voided the matching drop after mining both cells (1 kept vs 2 without it), the experience module stored the catalyst's exact 5 XP at a sweep target, stored none with the module off, and swept the leftover orbs once switched on, and the item-entity sweep stored a dropped 3-diamond stack at a sweep target (the entity removed) while a non-sweep target kept it and the filter voided it, and the chest-minecart sweep emptied a 3-diamond cart into the quarry (removing it) at a sweep target while a non-sweep target kept its cart, the /quarryplus minecart switch gated it, and the filter voided the listed item but kept the rest, and the quarry's own working block state read true while a fed quarry mined and false once it finished, and the quarry's facing came from the player's placement (east) so its north-cell marker set adopted, while the same 5x5 rectangle beside a north-facing /setblock quarry never adopted, and a broken quarry's item carried its 926 FE and 2 cobblestone back into the placed quarry while a plain quarry read an empty buffer, and the quarry's own menu opened with its title, its nine machine slots on the module grid, the mined cobblestone readable and clickable out to the player while a plain stone block opened no screen, and hoppers reached the quarry's nine slots (the up, down and side faces sent their seeded stacks to the hoppers beside them, and a hopper facing away kept its stack), and the quarry pushed its storage out to a chest in all six directions (a chest beside it took a 3-diamond stack and left the quarry empty, while a full chest kept the stack), the quarry pushed its 2000 mB tank into a cauldron above it (which read water_cauldron) while the tank dropped by exactly its 1000 mB, a full cauldron kept the rest and a cauldron away from the quarry stayed empty, and a waterlogged oak slab in a pumped chain was picked up with a bucket (the slab stayed, reading waterlogged=false) for the one cell's 125 FE into a 1000 mB water tank, and a waterlogged slab at a pumped frame edge was picked up by the chain and not charged again (the slab stayed, reading waterlogged=false, with no damming frame written over it) for 2 charged cells' 750 FE into a 2000 mB tank while Phase J's corner edge still dammed, the pump chain never expanded DOWN (one cell drained from a water layer with water directly below it, which stayed), and the carried quarry recipe crafted exactly one quarryplus:quarry in a crafting table from its four tag ingredients, consuming 3 iron ingots, 1 obsidian, 2 diamond pickaxes, 1 dropper, 1 redstone block and 1 marker, and the carried marker recipe crafted exactly one quarryplus:marker from its two tag ingredients and one redstone torch, consuming 3 glowstone dust, 4 lapis lazuli and 1 redstone torch, and the carried flexible marker recipe crafted exactly one quarryplus:flexible_marker from green dye and markers, and a flexible marker placed by a player looking west stored direction west with its init box, moved its minX forward and then its minZ after the plate was turned north, and was adopted by the quarry beside it as its 10 x 10 box (400 blocks), consumed with one refunded, and the carried chunk marker recipe crafted exactly one quarryplus:chunk_marker from redstone dust and markers, and a chunk marker placed by a player looking west stored both axis directions negative with Y on its cell, moved its size and Y range by command (chunks [27..27] x [-1..0]) and was adopted by the quarry beside it as its 4 x 4 x 4 interior (64 blocks), consumed with one refunded, and a working quarry held exactly one chunk ticket at its own chunk, releasing it when the area finished, and the advanced quarry broke its whole (x, z) column for the 123 FE search plus 90 FE of breaks (287 of 500 left), counted 1 of 1 target, kept its 2 cobblestone and left the block below its DigMinY floor, and the advanced quarry charged a fluid cell of its column once (207 of 500 FE left for 123 search + 45 stone + 125 fluid), drained it to air with the source's bucket in its tank (1000 mB), and left the block below its floor, and the advanced quarry picked a waterlogged fluid cell of its column up with a bucket instead (the slab stayed, reading waterlogged=false, its water bucket stored in the tank (1000 mB) instead of the nine slots) for the same 207 of 500 FE, and the carried advanced quarry recipe crafted exactly one quarryplus:adv_quarry from its three tag ingredients and the quarry, consuming 2 diamond blocks, 2 emerald blocks, 1 dragon head, 1 nether star, 1 ender eye and 2 quarries, and the advanced pump drained a sealed 3 x 3 water layer for 900 of its 1024 FE into a 9000 mB water tank (leaving the pocket air), and with its delete switch on discarded one source for 100 FE and an empty tank, and the carried advanced pump recipe crafted exactly one quarryplus:adv_pump from its four tag ingredients and one bucket, consuming 4 iron ingots, 2 redstone dust, 1 diamond and 1 marker, and the advanced quarry dammed its frame-edge fluid for exactly 125 FE (207 of 500 left, 332 without it, tank 1000 mB with it and empty without) while a fluid in the floor layer stayed untouched, and the advanced quarry swept a 3-diamond item entity from its column box at a target that is not an x/z multiple of 3 (stored 3, the entity removed) while keeping one outside the box and sweeping none at 0 FE, and swept a chest minecart's 2 diamonds from the same box, and swept a falling block's carried stone into its slots (the entity removed) while storing nothing at 0 FE, and swept an experience orb into the exp module's stored points (7) with the module switched on, and the advanced quarry dammed the edge fluid of a broken block for one 125 FE edge cell (363 of 2000 left, 488 without it), and its clean-up walk cleared a soft block and a falling fluid cell for free while a source stayed (cleaned 2), and the advanced quarry pushed its 1000 mB tank into a cauldron above it (which read water_cauldron) while the tank read empty, a full cauldron kept the 1000 mB and a cauldron away stayed empty, and the advanced pump pushed its 9000 mB tank into a cauldron above it (which read water_cauldron) while exactly 1000 mB left it, a full cauldron kept the 8000 mB and a cauldron away stayed empty, and a cauldron under it took another bucket through the DOWN face (tank 8000 -> 7000 mB) while a diagonal cauldron stayed empty, then all four side faces took one bucket each (cauldrons S/W/N/E read water_cauldron, tank 7000 -> 3000 mB) while the full UP/DOWN cauldrons kept taking nothing, and the one-fluid tank kept its 3000 mB of water when a sealed lava source was drained (the lava cell gone, 924 of 1024 FE left), then the machine read 0 FE and done, and the advanced quarry drained a sealed 17-source column for all 17 charged fluid cells (2752 of 5000 FE left) while its 16-bucket tank stopped at 16000 mB (the 17th bucket refused and lost), and the advanced pump drained a sealed 23 x 23 pool of 529 water sources under repeated recharges while its 512-bucket tank stopped at 512000 mB (the 17 excess buckets refused and lost, every pooled source gone), and the advanced pump removed a 4,356-cell placeholder sheet spanning four layers whole under its saved frontier (tank 512000 mB, the leftover walk done, sampled cells air over 480 recharges), and a player's break of one placeholder removed its whole 26-connected sheet (all 27 sampled cells air) while a detached placeholder stayed, and the advanced pump's searchDownward switch gated the DOWN step of its layer flood (off: the far same-layer water stayed and the tank read one bucket; on: the DOWN step from the layer above drained it and the tank read two), and the advanced pump drained the higher of two connected sources first under a one-source budget (the higher cell left the pump's placeholder, the lower stayed minecraft:water, the tank read one bucket), and the advanced pump re-drained a cell refilled inside its placeholder sheet (tank 2000 mB at 0 FE) while its saved currentY never descended, and the advanced pump's capacity followed Efficiency (a 32768 FE feed clamped to 1024/1024 on an efficiency-0 pump, while the efficiency-5 pump held 32768/32768 and spent exactly 100 FE on one drained source)"
+echo "PASS: 1,000 FE mined the 3x3x3 stone cube into 27 cobblestone in the quarry's inventory, no FE mined nothing, an empty area mined nothing and kept its FE, a block outside the area stayed, linked markers bounded a fallback dig area, authentic first-tick adoption consumed the markers, refunded 4, mined exactly 36, frame construction built 44 cells for 660 FE before digging, the placement default area framed 92 cells for 1380 FE and dug its 243-block interior down to the floor exactly, the pump drained a 1-cell chain and dammed a corner frame edge for 250 FE into a 2000 mB water tank, enchantment coefficients debited 187/9/150/150 FE with a 60000 capacity under efficiency 5, the bedrock module charged 5000 FE to remove bottom-window bedrock while keeping the FE elsewhere, the repeat-tick module ran two actions per tick (4 blocks for 148 FE where the plain run mined 2), the filter module voided the matching drop after mining both cells (1 kept vs 2 without it), the experience module stored the catalyst's exact 5 XP at a sweep target, stored none with the module off, and swept the leftover orbs once switched on, and the item-entity sweep stored a dropped 3-diamond stack at a sweep target (the entity removed) while a non-sweep target kept it and the filter voided it, and the chest-minecart sweep emptied a 3-diamond cart into the quarry (removing it) at a sweep target while a non-sweep target kept its cart, the /quarryplus minecart switch gated it, and the filter voided the listed item but kept the rest, and the quarry's own working block state read true while a fed quarry mined and false once it finished, and the quarry's facing came from the player's placement (east) so its north-cell marker set adopted, while the same 5x5 rectangle beside a north-facing /setblock quarry never adopted, and a broken quarry's item carried its 926 FE and 2 cobblestone back into the placed quarry while a plain quarry read an empty buffer, and the quarry's own menu opened with its title, its nine machine slots on the module grid, the mined cobblestone readable and clickable out to the player while a plain stone block opened no screen, and hoppers reached the quarry's nine slots (the up, down and side faces sent their seeded stacks to the hoppers beside them, and a hopper facing away kept its stack), and the quarry pushed its storage out to a chest in all six directions (a chest beside it took a 3-diamond stack and left the quarry empty, while a full chest kept the stack), the quarry pushed its 2000 mB tank into a cauldron above it (which read water_cauldron) while the tank dropped by exactly its 1000 mB, a full cauldron kept the rest and a cauldron away from the quarry stayed empty, and a waterlogged oak slab in a pumped chain was picked up with a bucket (the slab stayed, reading waterlogged=false) for the one cell's 125 FE into a 1000 mB water tank, and a waterlogged slab at a pumped frame edge was picked up by the chain and not charged again (the slab stayed, reading waterlogged=false, with no damming frame written over it) for 2 charged cells' 750 FE into a 2000 mB tank while Phase J's corner edge still dammed, the pump chain never expanded DOWN (one cell drained from a water layer with water directly below it, which stayed), and the carried quarry recipe crafted exactly one quarryplus:quarry in a crafting table from its four tag ingredients, consuming 3 iron ingots, 1 obsidian, 2 diamond pickaxes, 1 dropper, 1 redstone block and 1 marker, and the carried marker recipe crafted exactly one quarryplus:marker from its two tag ingredients and one redstone torch, consuming 3 glowstone dust, 4 lapis lazuli and 1 redstone torch, and the carried flexible marker recipe crafted exactly one quarryplus:flexible_marker from green dye and markers, and a flexible marker placed by a player looking west stored direction west with its init box, moved its minX forward and then its minZ after the plate was turned north, and was adopted by the quarry beside it as its 10 x 10 box (400 blocks), consumed with one refunded, and the carried chunk marker recipe crafted exactly one quarryplus:chunk_marker from redstone dust and markers, and a chunk marker placed by a player looking west stored both axis directions negative with Y on its cell, moved its size and Y range by command (chunks [27..27] x [-1..0]) and was adopted by the quarry beside it as its 4 x 4 x 4 interior (64 blocks), consumed with one refunded, and a working quarry held exactly one chunk ticket at its own chunk, releasing it when the area finished, and the advanced quarry broke its whole (x, z) column for the 123 FE search plus 90 FE of breaks (287 of 500 left), counted 1 of 1 target, kept its 2 cobblestone and left the block below its DigMinY floor, and the advanced quarry charged a fluid cell of its column once (207 of 500 FE left for 123 search + 45 stone + 125 fluid), drained it to air with the source's bucket in its tank (1000 mB), and left the block below its floor, and the advanced quarry picked a waterlogged fluid cell of its column up with a bucket instead (the slab stayed, reading waterlogged=false, its water bucket stored in the tank (1000 mB) instead of the nine slots) for the same 207 of 500 FE, and the carried advanced quarry recipe crafted exactly one quarryplus:adv_quarry from its three tag ingredients and the quarry, consuming 2 diamond blocks, 2 emerald blocks, 1 dragon head, 1 nether star, 1 ender eye and 2 quarries, and the advanced pump drained a sealed 3 x 3 water layer for 900 of its 1024 FE into a 9000 mB water tank (leaving the pocket air), and with its delete switch on discarded one source for 100 FE and an empty tank, and the carried advanced pump recipe crafted exactly one quarryplus:adv_pump from its four tag ingredients and one bucket, consuming 4 iron ingots, 2 redstone dust, 1 diamond and 1 marker, and the advanced quarry dammed its frame-edge fluid for exactly 125 FE (207 of 500 left, 332 without it, tank 1000 mB with it and empty without) while a fluid in the floor layer stayed untouched, and the advanced quarry swept a 3-diamond item entity from its column box at a target that is not an x/z multiple of 3 (stored 3, the entity removed) while keeping one outside the box and sweeping none at 0 FE, and swept a chest minecart's 2 diamonds from the same box, and swept a falling block's carried stone into its slots (the entity removed) while storing nothing at 0 FE, and swept an experience orb into the exp module's stored points (7) with the module switched on, and the advanced quarry dammed the edge fluid of a broken block for one 125 FE edge cell (363 of 2000 left, 488 without it), and its clean-up walk cleared a soft block and a falling fluid cell for free while a source stayed (cleaned 2), and the advanced quarry pushed its 1000 mB tank into a cauldron above it (which read water_cauldron) while the tank read empty, a full cauldron kept the 1000 mB and a cauldron away stayed empty, and the advanced pump pushed its 9000 mB tank into a cauldron above it (which read water_cauldron) while exactly 1000 mB left it, a full cauldron kept the 8000 mB and a cauldron away stayed empty, and a cauldron under it took another bucket through the DOWN face (tank 8000 -> 7000 mB) while a diagonal cauldron stayed empty, then all four side faces took one bucket each (cauldrons S/W/N/E read water_cauldron, tank 7000 -> 3000 mB) while the full UP/DOWN cauldrons kept taking nothing, and the one-fluid tank kept its 3000 mB of water when a sealed lava source was drained (the lava cell gone, 924 of 1024 FE left), then the machine read 0 FE and done, and the advanced quarry drained a sealed 17-source column for all 17 charged fluid cells (2752 of 5000 FE left) while its 16-bucket tank stopped at 16000 mB (the 17th bucket refused and lost), and the advanced pump drained a sealed 23 x 23 pool of 529 water sources under repeated recharges while its 512-bucket tank stopped at 512000 mB (the 17 excess buckets refused and lost, every pooled source gone), and the advanced pump removed a 4,356-cell placeholder sheet spanning four layers whole under its saved frontier (tank 512000 mB, the leftover walk done, sampled cells air over 480 recharges), and a player's break of one placeholder removed its whole 26-connected sheet (all 27 sampled cells air) while a detached placeholder stayed, and the advanced pump's searchDownward switch gated the DOWN step of its layer flood (off: the far same-layer water stayed and the tank read one bucket; on: the DOWN step from the layer above drained it and the tank read two), and the advanced pump drained the higher of two connected sources first under a one-source budget (the higher cell left the pump's placeholder, the lower stayed minecraft:water, the tank read one bucket), and the advanced pump re-drained a cell refilled inside its placeholder sheet (tank 2000 mB at 0 FE) while its saved currentY never descended, and the advanced pump's capacity followed Efficiency (a 32768 FE feed clamped to 1024/1024 on an efficiency-0 pump, while the efficiency-5 pump held 32768/32768 and spent exactly 100 FE on one drained source), and the advanced pump's placeFrame default dammed the outside-range horizontal neighbour to quarryplus:frame[damming=true] for free while draining the in-range source for 100 FE (tank 2000 mB), whereas with placeFrame off the same outside source stayed minecraft:water and only 1000 mB was stored"
